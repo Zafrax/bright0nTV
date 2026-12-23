@@ -872,8 +872,53 @@ static void *hook_dlopen(const char *path, int mode) {
     return NULL;
 }
 
+/* UIKit asks MobileGestalt for the device class once per process and keeps the answer. If something asks before our
+   hook is in, UIKit stays an Apple TV there and skips Shared~ipad.artwork, which leaves title bars black.
+   Unslid addresses in the 6.1.3 (10B329) iPad2,1 shared cache. */
+#define UIKIT_BASE              0x32f68000
+#define UIKIT_DEVICE_IDIOM      0x32f793d8 /* the function that keeps the answer */
+#define UIKIT_DEVICE_IDIOM_ONCE 0x39a1d8a8 /* its dispatch_once token, -1 when done */
+#define UIKIT_DEVICE_IDIOM_KEPT 0x39a1d8ac /* 0 iPhone, 1 iPad, 2 Apple TV */
+
+static void correct_kept_device_idiom(const char *prog) {
+    static const uint8_t code[16] = { 0x90, 0xb5, 0x44, 0xf2, 0xa8, 0x44, 0x01, 0xaf,
+                                      0xc0, 0xf2, 0xaa, 0x64, 0x7c, 0x44, 0xa0, 0x69 };
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name || !strstr(name, "/UIKit.framework/UIKit")) continue;
+        const void *header = _dyld_get_image_header(i);
+        if (!image_contains(header, UIKIT_DEVICE_IDIOM, UIKIT_DEVICE_IDIOM + sizeof(code)) ||
+            !image_contains(header, UIKIT_DEVICE_IDIOM_ONCE, UIKIT_DEVICE_IDIOM_KEPT + 4)) return;
+        uintptr_t slide = (uintptr_t)header - UIKIT_BASE;
+        if (memcmp((const void *)(UIKIT_DEVICE_IDIOM + slide), code, sizeof(code)) != 0) return;
+        volatile int32_t *once = (volatile int32_t *)(UIKIT_DEVICE_IDIOM_ONCE + slide);
+        volatile int32_t *kept = (volatile int32_t *)(UIKIT_DEVICE_IDIOM_KEPT + slide);
+        if (*once == -1 && *kept != 1) {
+            char line[128];
+            snprintf(line, sizeof(line), "UIKit in %s had kept device type %d; changed it to iPad.", prog, (int)*kept);
+            *kept = 1;
+            ios4atv_log(line);
+        }
+        return;
+    }
+}
+
+/* The shared artwork may have been set up with the wrong answer before that. Not safe until UIKit is running. */
+static void use_ipad_artwork(void) {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    Class cls = objc_getClass("UIImageTableArtwork");
+    if (!cls || !object_responds((id)cls, "sharedInstance")) return;
+    id artwork = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("sharedInstance"));
+    if (artwork && object_responds(artwork, "setPreferredIdiom:")) {
+        ((void (*)(id, SEL, int))objc_msgSend)(artwork, sel_registerName("setPreferredIdiom:"), 1);
+    }
+}
+
 static IMP orig_NavBg_update = NULL;
 static void hook_NavBg_update(id self, SEL _cmd) {
+    use_ipad_artwork();
     ((void (*)(id, SEL))orig_NavBg_update)(self, _cmd);
     id img = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("image"));
     if (!img) {
@@ -1129,6 +1174,7 @@ static void init_landscape_hooks(bool isSpringBoard) {
 /* What UIKit ended up with, which is what decides whether the mode alone is enough */
 static IMP orig_SB_didFinishLaunching = NULL;
 static void hook_SB_didFinishLaunching(id self, SEL _cmd, id app) {
+    use_ipad_artwork();
     ((void (*)(id, SEL, id))orig_SB_didFinishLaunching)(self, _cmd, app);
     id scr = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIScreen"), sel_registerName("mainScreen"));
     if (!scr) return;
@@ -1177,6 +1223,17 @@ static void ios4atv_init(void) {
         return;
     }
 
+    /* Hook MobileGestalt: on iOS 6 armv7, _MGCopyAnswer starts with a 4-byte 'b.w +0' (00 f0 00 b8)
+       falling straight into _MGCopyAnswer_internal at +4! Hooking +4 avoids overwriting _MGCopyAnswer_internal!
+       This comes first because UIKit and CoreGraphics keep the first device class they are told. */
+    uintptr_t mgAddr = (uintptr_t)MGCopyAnswer;
+    const uint8_t *mgBytes = (const uint8_t *)(mgAddr & ~(uintptr_t)1);
+    if (mgBytes[0] == 0x00 && mgBytes[1] == 0xf0 && mgBytes[2] == 0x00 && mgBytes[3] == 0xb8) {
+        mgAddr += 4;
+    }
+    MSHookFunction((void *)mgAddr, (void *)hook_MGCopyAnswer_internal, (void **)&orig_MGCopyAnswer_internal);
+    correct_kept_device_idiom(prog);
+
     /* Spoof hw.machine -> iPad2,1 and CoreFoundation _CFSetProductName("ipad") so all ~ipad.png / ~ipad.nib
        resources (e.g. SlideshowLandscape~ipad.png, Shared~ipad.artwork) and libhidsupport resolve as iPad! */
     void *sysSym = dlsym((void *)(intptr_t)(-2), "sysctlbyname");
@@ -1215,14 +1272,6 @@ static void ios4atv_init(void) {
         init_landscape_hooks(strcmp(prog, "SpringBoard") == 0);
     }
 
-    /* Hook MobileGestalt: on iOS 6 armv7, _MGCopyAnswer starts with a 4-byte 'b.w +0' (00 f0 00 b8)
-       falling straight into _MGCopyAnswer_internal at +4! Hooking +4 avoids overwriting _MGCopyAnswer_internal! */
-    uintptr_t mgAddr = (uintptr_t)MGCopyAnswer;
-    const uint8_t *mgBytes = (const uint8_t *)(mgAddr & ~(uintptr_t)1);
-    if (mgBytes[0] == 0x00 && mgBytes[1] == 0xf0 && mgBytes[2] == 0x00 && mgBytes[3] == 0xb8) {
-        mgAddr += 4;
-    }
-    MSHookFunction((void *)mgAddr, (void *)hook_MGCopyAnswer_internal, (void **)&orig_MGCopyAnswer_internal);
     MSHookFunction((void *)SCNetworkReachabilityGetFlags, (void *)hook_SCNetworkReachabilityGetFlags,
                    (void **)&orig_SCNetworkReachabilityGetFlags);
 
