@@ -402,8 +402,8 @@ static void log_display_class_methods(void) {
 }
 
 /* A real iPad has a 1024x768 panel that iOS treats as a 768x1024 screen turned a quarter turn. To get iOS's
-   landscape layouts, do the same here: turn the render output, and tell GraphicsServices the turned size, which
-   is what UIScreen reads. SpringBoard asks for it by writing DISPLAY_ACTIVE_PATH and posting DISPLAY_NOTIFICATION;
+   landscape layouts, do the same here: turn the render output, and give backboardd the turned size. It passes that
+   to every app's GraphicsServices, which is what UIScreen reads, and uses it to place touches. SpringBoard asks for it by writing DISPLAY_ACTIVE_PATH and posting DISPLAY_NOTIFICATION;
    backboardd answers in DISPLAY_TURNED_PATH. */
 #define DISPLAY_REQUEST_PATH  "/var/mobile/Library/Preferences/com.ios4atv.display"
 #define DISPLAY_ACTIVE_PATH   "/var/mobile/Library/Preferences/com.ios4atv.display.active"
@@ -432,7 +432,7 @@ static DisplayRotation parse_display_rotation(const char *text) {
     if (fields >= 1 && strcmp(name, "off") == 0) {
         rot.turn = false;
     } else if (fields == 2 && (strcmp(name, "portrait") == 0 || strcmp(name, "portraitUpsideDown") == 0) &&
-               angle >= -270 && angle <= 270) {
+               (angle == 90 || angle == 270)) {
         snprintf(rot.orientation, sizeof(rot.orientation), "%s", name);
         rot.angle = angle;
     }
@@ -450,11 +450,10 @@ static DisplayRotation read_display_rotation(void) {
 }
 
 /* GSSetMainScreenInfo(width, height, scale, radians). armv7 iOS passes floats in core registers, so taking raw
-   words works whether width and height are integers or floats; the values seen show which they are. */
+   words works whether width and height are integers or floats; the values seen show which they are.
+   backboardd normally hands apps the turned size already; this covers one that starts with the old size. */
 static bool g_landscapeActive = false;
 static float g_landscapeRadians = 0.0f;
-static uint32_t g_screenInfo[4];
-static bool g_haveScreenInfo = false;
 static void (*orig_GSSetMainScreenInfo)(uint32_t, uint32_t, uint32_t, uint32_t) = NULL;
 
 static uint32_t float_bits(float f) {
@@ -479,8 +478,6 @@ static uint32_t dimension_like(uint32_t sample, float value) {
 }
 
 static void hook_GSSetMainScreenInfo(uint32_t w, uint32_t h, uint32_t scale, uint32_t radians) {
-    g_screenInfo[0] = w; g_screenInfo[1] = h; g_screenInfo[2] = scale; g_screenInfo[3] = radians;
-    g_haveScreenInfo = true;
     if (g_landscapeActive && dimension_value(w) > dimension_value(h)) {
         uint32_t t = w; w = h; h = t;
         radians = float_bits(g_landscapeRadians);
@@ -504,6 +501,72 @@ static void write_turned_answer(const char *text) {
     fclose(f);
 }
 
+/* Where backboardd (Apple TV 5.3, 10B809) keeps the main screen's geometry: unslid addresses of 32-bit words */
+#define BB_SCREEN_WIDTH    0x46488
+#define BB_SCREEN_HEIGHT   0x4648c
+#define BB_SCREEN_DEGREES  0x464a0 /* int */
+#define BB_SCREEN_SCALE    0x464ac /* float */
+#define BB_SCREEN_RADIANS  0x464b0 /* float */
+
+extern uint32_t _dyld_image_count(void);
+extern const char *_dyld_get_image_name(uint32_t image_index);
+extern const void *_dyld_get_image_header(uint32_t image_index);
+extern intptr_t _dyld_get_image_vmaddr_slide(uint32_t image_index);
+
+/* Whether a 32-bit Mach-O image has [start, end) inside one of its segments */
+static bool image_contains(const void *header, uint32_t start, uint32_t end) {
+    const uint32_t *h = (const uint32_t *)header;
+    const uint8_t *cmd = (const uint8_t *)header + 28;
+    if (h[0] != 0xfeedface) return false;
+    for (uint32_t i = 0; i < h[4]; i++) {
+        const uint32_t *lc = (const uint32_t *)cmd;
+        if (lc[0] == 1 /* LC_SEGMENT */ && start >= lc[6] && end <= lc[6] + lc[7]) return true;
+        cmd += lc[1];
+    }
+    return false;
+}
+
+static bool is_size_pair(float w, float h, float a, float b) {
+    return (w == a && h == b) || (w == b && h == a);
+}
+
+/* Only trust the addresses if every word there looks like this screen's geometry */
+static bool screen_geometry_is_valid(uint32_t w, uint32_t h, uint32_t degrees, uint32_t scale, CGSize output) {
+    float fw = dimension_value(w), fh = dimension_value(h);
+    return (is_size_pair(fw, fh, output.width, output.height) || is_size_pair(fw, fh, 1280.0f, 720.0f)) &&
+           (degrees == 0 || degrees == 90 || degrees == 270) && scale == float_bits(1.0f);
+}
+
+static bool set_backboardd_geometry(CGSize output, int degrees) {
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *name = _dyld_get_image_name(i);
+        size_t len = name ? strlen(name) : 0;
+        if (len < 11 || strcmp(name + len - 11, "/backboardd") != 0) continue;
+        if (!image_contains(_dyld_get_image_header(i), BB_SCREEN_WIDTH, BB_SCREEN_RADIANS + 4)) return false;
+
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        volatile uint32_t *w = (volatile uint32_t *)(slide + BB_SCREEN_WIDTH);
+        volatile uint32_t *h = (volatile uint32_t *)(slide + BB_SCREEN_HEIGHT);
+        volatile uint32_t *deg = (volatile uint32_t *)(slide + BB_SCREEN_DEGREES);
+        volatile uint32_t *scale = (volatile uint32_t *)(slide + BB_SCREEN_SCALE);
+        volatile uint32_t *rad = (volatile uint32_t *)(slide + BB_SCREEN_RADIANS);
+        char line[160];
+        snprintf(line, sizeof(line), "Display: backboardd had %dx%d, %d degrees, scale 0x%x, radians 0x%x.",
+                 (int)dimension_value(*w), (int)dimension_value(*h), (int)*deg, (unsigned)*scale, (unsigned)*rad);
+        ios4atv_log(line);
+        if (!screen_geometry_is_valid(*w, *h, *deg, *scale, output)) return false;
+
+        bool swap = degrees == 90 || degrees == 270;
+        uint32_t sample = *w;
+        *w = dimension_like(sample, swap ? output.height : output.width);
+        *h = dimension_like(sample, swap ? output.width : output.height);
+        *deg = (uint32_t)degrees;
+        *rad = float_bits((float)degrees * 3.14159265f / 180.0f);
+        return true;
+    }
+    return false;
+}
+
 /* backboardd only */
 static void apply_display_rotation(void) {
     static char neutral[24] = "";
@@ -518,9 +581,8 @@ static void apply_display_rotation(void) {
     Class clsServer = objc_getClass("CAWindowServer");
     id server = clsServer ? ((id (*)(id, SEL))objc_msgSend)((id)clsServer, sel_registerName("serverIfRunning")) : NULL;
     id displays = server ? ((id (*)(id, SEL))objc_msgSend)(server, sel_registerName("displays")) : NULL;
-    if (!orig_GSSetMainScreenInfo || !g_haveScreenInfo || !displays ||
-        ((unsigned (*)(id, SEL))objc_msgSend)(displays, sel_registerName("count")) == 0) {
-        ios4atv_log("Display: cannot turn the screen (no display or no screen info seen).");
+    if (!displays || ((unsigned (*)(id, SEL))objc_msgSend)(displays, sel_registerName("count")) == 0) {
+        ios4atv_log("Display: cannot turn the screen (no window server display).");
         return;
     }
     id display = ((id (*)(id, SEL, unsigned))objc_msgSend)(displays, sel_registerName("objectAtIndex:"), 0);
@@ -530,18 +592,17 @@ static void apply_display_rotation(void) {
             snprintf(neutral, sizeof(neutral), "landscapeRight");
         }
     }
+    /* Geometry first: if backboardd is not the version we know, leave the picture alone too */
+    CGRect b = ((CGRect (*)(id, SEL))objc_msgSend_stret)(display, sel_registerName("bounds"));
+    if (!set_backboardd_geometry(b.size, turn ? rot.angle : 0)) {
+        ios4atv_log("Display: backboardd's screen geometry is not where expected; not turning the screen.");
+        return;
+    }
     const char *target = turn ? rot.orientation : neutral;
     CFStringRef value = CFStringCreateWithCString(kCFAllocatorDefault, target, kCFStringEncodingUTF8);
     ((void (*)(id, SEL, id))objc_msgSend)(display, sel_registerName("setOrientation:"), (id)value);
     CFRelease(value);
-
     g_landscapeActive = turn;
-    g_landscapeRadians = (float)rot.angle * 3.14159265f / 180.0f;
-    /* The mode may have changed since this was last set, so take the size from the display itself */
-    CGRect b = ((CGRect (*)(id, SEL))objc_msgSend_stret)(display, sel_registerName("bounds"));
-    hook_GSSetMainScreenInfo(dimension_like(g_screenInfo[0], b.size.width),
-                             dimension_like(g_screenInfo[1], b.size.height),
-                             g_screenInfo[2], turn ? g_screenInfo[3] : float_bits(0.0f));
     write_turned_answer(turn ? "yes\n" : "no\n");
     snprintf(line, sizeof(line), "Display: output %dx%d, was %s, now %s, reported angle %d.",
              (int)b.size.width, (int)b.size.height, neutral, target, turn ? rot.angle : 0);
@@ -562,7 +623,6 @@ static void *display_rotation_thread(void *arg) {
 
 static void init_backboardd_hooks(void) {
     log_display_class_methods();
-    hook_screen_info();
     pthread_t rotationThread;
     if (pthread_create(&rotationThread, NULL, display_rotation_thread, NULL) != 0) {
         ios4atv_log("Display: could not start the rotation listener.");
