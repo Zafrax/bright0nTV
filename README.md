@@ -57,7 +57,7 @@ Run stock **iOS 6.1.3 (iPad UI)** alongside **Apple TV Software 5.3** on a jailb
 Or specify the Apple TV's IP address directly (and optionally `--with-cydia` to also install native iOS 6 Cydia 1.1.30 on the iOS 6 Home Screen):
 
 ```bash
-./install.sh 192.168.4.51 --with-cydia
+./install.sh <apple-tv-ip> --with-cydia
 ```
 
 ### Installer Options
