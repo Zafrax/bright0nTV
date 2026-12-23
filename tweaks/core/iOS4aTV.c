@@ -580,9 +580,10 @@ static CFIndex remap_keyboard_field(CFIndex (*read)(IOHIDEventRef, uint32_t, uin
     CFIndex page = field == HID_FIELD_PAGE ? val : read(event, HID_FIELD_PAGE, options);
     CFIndex usage = field == HID_FIELD_USAGE ? val : read(event, HID_FIELD_USAGE, options);
     bool eject = page == 0x0C && usage == 0xB8;
+    bool escape = page == 0x07 && usage == 0x29;
     bool remoteMenu = page == 0x01 && usage == 0x86;
     int button = remote_button(page, usage);
-    if ((!eject && !remoteMenu && !button) || access("/var/mobile/Library/Preferences/com.ios4atv.active", F_OK) != 0) {
+    if ((!eject && !escape && !remoteMenu && !button) || access("/var/mobile/Library/Preferences/com.ios4atv.active", F_OK) != 0) {
         return val;
     }
     if (button) {
@@ -592,7 +593,8 @@ static CFIndex remap_keyboard_field(CFIndex (*read)(IOHIDEventRef, uint32_t, uin
     if (remoteMenu && is_menu_repeat(event, read(event, HID_FIELD_DOWN, options) != 0)) {
         return field == HID_FIELD_PAGE ? 0x0C : 0;
     }
-    return field == HID_FIELD_PAGE ? 0x0C /* Consumer */ : 0x40 /* kHIDUsage_Csmr_Menu (Home Button) */;
+    if (field == HID_FIELD_PAGE) return 0x0C; /* Consumer */
+    return eject ? 0x30 /* kHIDUsage_Csmr_Power (Lock button) */ : 0x40 /* kHIDUsage_Csmr_Menu (Home button) */;
 }
 
 static CFIndex read_event_field(IOHIDEventRef event, uint32_t field, uint32_t options) {
@@ -836,7 +838,7 @@ static void init_backboardd_hooks(void) {
     if (fn_IOHIDEventGetType && getIntOptSym) {
         MSHookFunction(getIntOptSym, (void *)hook_IOHIDEventGetIntegerValueWithOptions, (void **)&orig_IOHIDEventGetIntegerValueWithOptions);
     }
-    ios4atv_log("Hooked IOHIDEventGetIntegerValue in backboardd (Eject and remote Menu -> Home 0x0C/0x40).");
+    ios4atv_log("Hooked IOHIDEventGetIntegerValue in backboardd (Esc and remote Menu -> Home, Eject -> Lock).");
     pthread_t remoteThread;
     if (pthread_create(&remoteThread, NULL, remote_pointer_thread, NULL) != 0) {
         ios4atv_log("Remote: could not start the pointer thread.");
