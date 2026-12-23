@@ -1038,15 +1038,38 @@ static bool hook_dlopen_preflight(const char *path) {
     return false;
 }
 
+/* With no photos on the device, Settings > Brightness & Wallpaper puts the built-in wallpaper album right on the page,
+   and crashes if the photo library doesn't have that album. assetsd normally creates it. Say there are photos when it is
+   missing, so the page shows its usual wallpaper row instead. */
+static IMP orig_PLPhotoLibrary_hasPhoto = NULL;
+static char hook_PLPhotoLibrary_hasPhoto(id self, SEL _cmd) {
+    char has = ((char (*)(id, SEL))orig_PLPhotoLibrary_hasPhoto)(self, _cmd);
+    Class clsAlbum = has ? NULL : objc_getClass("PLGenericAlbum");
+    if (!clsAlbum) return has;
+    if (((id (*)(id, SEL, id))objc_msgSend)((id)clsAlbum, sel_registerName("wallpaperAlbumInLibrary:"), self)) return has;
+    ios4atv_log("Settings: the photo library has no wallpaper album.");
+    return 1;
+}
+
+static void init_wallpaper_page_hook(void) {
+    Class cls = objc_getClass("PLPhotoLibrary");
+    if (cls && !orig_PLPhotoLibrary_hasPhoto) {
+        MSHookMessageEx(cls, sel_registerName("hasAtLeastOnePhoto"), (IMP)hook_PLPhotoLibrary_hasPhoto,
+                        &orig_PLPhotoLibrary_hasPhoto);
+    }
+}
+
 static void *(*orig_dlopen)(const char *path, int mode) = NULL;
 static void *hook_dlopen(const char *path, int mode) {
     void *h = orig_dlopen ? orig_dlopen(path, mode) : NULL;
-    if (h) return h;
     char canon[512];
-    if (orig_dlopen && map_stashed_to_canonical(path, canon, sizeof(canon))) {
-        return orig_dlopen(canon, mode);
+    if (!h && orig_dlopen && map_stashed_to_canonical(path, canon, sizeof(canon))) {
+        h = orig_dlopen(canon, mode);
     }
-    return NULL;
+    if (h && path && strstr(path, "/Wallpaper.bundle/")) {
+        init_wallpaper_page_hook();
+    }
+    return h;
 }
 
 static bool object_responds(id obj, const char *sel) {
