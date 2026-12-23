@@ -135,7 +135,7 @@ for twk in iOS4aTV BTMouseEnabler; do
     fi
 done
 
-# The iOS4aTV page in Settings (needs the preferenceloader package)
+# The bright0nTV page in Settings (needs the preferenceloader package)
 if [ -f "$IOS6/bins/iOS4aTV_settings.plist" ]; then
     mkdir -p /Library/PreferenceLoader/Preferences
     cp -f "$IOS6/bins/iOS4aTV_settings.plist" /Library/PreferenceLoader/Preferences/iOS4aTV.plist

@@ -152,7 +152,7 @@ static void scan_installed_apps(void) {
 static void vc_viewDidLoad(id self, SEL _cmd) {
     struct objc_super sup = { self, objc_getClass("UITableViewController") };
     ((void (*)(struct objc_super *, SEL))objc_msgSendSuper2)(&sup, _cmd);
-    ((void (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("setTitle:"), nsstr("iOS4aTV Control Center"));
+    ((void (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("setTitle:"), nsstr("bright0nTV"));
     scan_installed_apps();
 }
 

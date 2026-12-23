@@ -842,7 +842,7 @@ static void hook_SBAway_dimScreen(id self, SEL _cmd, char animated) {
 }
 
 /* MouseSupport unlocks the Lock Screen on any mouse click, with the sound off, by calling attemptUnlock and then
-   unlockWithSound:. Unless Settings > iOS4aTV says a tap should unlock, ignore both, so the click reaches the slider
+   unlockWithSound:. Unless Settings > bright0nTV says a tap should unlock, ignore both, so the click reaches the slider
    like a finger would. Everything else that unlocks (Home button, SpringBoard itself) still works. */
 static bool tap_unlocks(void) {
     CFStringRef domain = make_cfstr("com.ios4atv.settings");

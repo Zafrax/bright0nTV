@@ -8,7 +8,7 @@ Run stock **iOS 6.1.3 (iPad UI)** alongside **Apple TV Software 5.3** on a jailb
 
 - **Instant Live Dual-Boot Switching (No Reboot)**
   - **Apple TV → iOS 6:** Click the custom **iOS 6** tile right on the Apple TV 5.3 main menu (`iOS6.appliance` + `BRApplianceManager` whitelist bypass).
-  - **iOS 6 → Apple TV:** Tap the **Apple TV** app (`SwitchToTV.app`) on the iOS 6 Home Screen.
+  - **iOS 6 → Apple TV:** Tap the **bright0nTV** app (`SwitchToTV.app`) on the iOS 6 Home Screen.
   - **Brick-Proof Cold-Boot Guard:** A startup guard in `/usr/libexec/cydia/startup` restores `/Applications` and `/System/Library/Fonts` on every power cycle, so unplugging the Apple TV always boots cleanly into stock Apple TV 5.3.
 - **Full Stock iPad iOS 6.1.3 UI & Apps**
   - Uses a private iPad2,1 6.1.3 (`10B329`) `dyld_shared_cache_armv7` injected per-app via `backboardd` without polluting system daemons or `sshd`.
@@ -21,7 +21,7 @@ Run stock **iOS 6.1.3 (iPad UI)** alongside **Apple TV Software 5.3** on a jailb
   - **Keyboard Eject → Home Button:** Pressing **Eject** on a Bluetooth or USB Apple keyboard acts as the iOS **Home** button (single press = Home, double press = Multitasking switcher, hold = long-press).
   - **Apple Remote (experimental):** The arrows move the mouse pointer (faster while held), the center button taps, and **Menu** is the **Home** button.
   - **Magic Mouse 1 scrolling (experimental):** Slide a finger on the mouse to scroll whatever is under the pointer. If turning it on ever crashes Bluetooth, it stays off until `/tmp/com.ios4atv.magicmouse.trying` is deleted.
-  - **Swipe or tap to unlock:** Choose in **Settings > iOS4aTV**. Swipe is the default.
+  - **Swipe or tap to unlock:** Choose in **Settings > bright0nTV**. Swipe is the default.
   - **HDMI Never-Blank & Picture Frame:** Keeps HDMI output active on idle and falls back to the Lock Screen / Picture Frame slideshow instead of blacking out the TV.
 
 ---
