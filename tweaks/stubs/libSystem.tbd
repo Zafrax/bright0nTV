@@ -7,7 +7,7 @@ exports:
     symbols:     [ _fopen, _fclose, _fprintf, _fflush, _fgets, _fread, _fwrite,
                    _printf, _snprintf, _vsnprintf, _puts, _perror, _exit, __exit,
                    _syslog, _getprogname, _getpid, _getuid, _geteuid, _setuid, _setgid,
-                   _strcmp, _strncmp, _strstr, _strlen, _strdup, _strcpy, _strncpy,
+                   _strcmp, _strncmp, _strstr, _strlen, _strdup, _strcpy, _strncpy, _strcspn, _fputs,
                    _memcpy, _memset, _memcmp, _malloc, _calloc, _free,
                    _dlopen, _dlsym, _dlerror, _mprotect, _sys_icache_invalidate,
                    __dyld_image_count, __dyld_get_image_name, __dyld_get_image_header,

@@ -75,6 +75,16 @@ When installation completes, your Apple TV main menu will reload with the **iOS 
   - In iOS 6, go to **Settings → Bluetooth**.
 - **Home Button on Keyboard:** Press **Eject** on an Apple Bluetooth/USB keyboard (single press = Home, double press = App Switcher).
 - **Per-App 4:3 Mode (`1024×768 → 960×720`):** Create `/var/mobile/Library/Preferences/com.ios4atv.prefs.plist` with `GlobalFourThree = true` or a `FourThreeApps` dictionary mapping bundle IDs to `true`.
+- **Real `1024×768` output (experimental):** asks the TV for a true 4:3 iPad-sized picture, so the Home Screen, apps, keyboard, and alerts share one iPad-sized screen with no per-app resizing. It only works if your TV offers that mode. Run these over SSH while in iOS 6:
+
+  ```bash
+  /usr/local/bin/ios4atv-switch display try     # this time only; any later restart goes back to 1280x720
+  /usr/local/bin/ios4atv-switch display keep    # use it every time iOS 6 starts
+  /usr/local/bin/ios4atv-switch display 720p    # turn it off
+  /usr/local/bin/ios4atv-switch display status  # what the TV offers and what was chosen
+  ```
+
+  If the picture disappears, run `display 720p`, or unplug the power to return to stock Apple TV. If the picture is stretched, set the TV's aspect ratio to 4:3.
 
 ---
 

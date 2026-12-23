@@ -28,6 +28,8 @@ extern CFArrayRef CFArrayCreate(CFAllocatorRef allocator, const void **values, C
 extern const void *CFDictionaryGetValue(CFDictionaryRef theDict, const void *key);
 extern unsigned long CFGetTypeID(CFTypeRef cf);
 extern unsigned long CFBooleanGetTypeID(void);
+extern unsigned long CFNumberGetTypeID(void);
+extern bool CFNumberGetValue(CFNumberRef number, CFIndex theType, void *valuePtr);
 extern bool CFBooleanGetValue(CFBooleanRef boolean);
 extern CFTypeRef CFRetain(CFTypeRef cf);
 extern void CFRelease(CFTypeRef cf);
@@ -51,6 +53,13 @@ typedef id (*IMP)(id, SEL, ...);
 extern Class objc_getClass(const char *name);
 extern SEL sel_registerName(const char *str);
 extern id objc_msgSend(id self, SEL op, ...);
+typedef struct objc_method *Method;
+extern Method *class_copyMethodList(Class cls, unsigned int *outCount);
+extern SEL method_getName(Method m);
+extern const char *method_getTypeEncoding(Method m);
+extern const char *sel_getName(SEL sel);
+extern void *objc_autoreleasePoolPush(void);
+extern void objc_autoreleasePoolPop(void *pool);
 extern void objc_msgSend_stret(void *retAddr, id self, SEL op, ...);
 
 /* System & Substrate */
@@ -191,6 +200,16 @@ static int gestalt_override_bool(const char *k) {
     return -1;
 }
 
+/* Set once per process when SpringBoard has put the HDMI output into a real 1024x768 mode (section 6) */
+static bool g_hdmi1024Active = false;
+
+/* The Apple TV reports its panel as 1280x720; keep whichever way round it does so, but at iPad size. */
+static int32_t panel_dimension_for_hdmi1024(int32_t dim) {
+    if (dim == 1280) return 1024;
+    if (dim == 720) return 768;
+    return dim;
+}
+
 static CFTypeRef hook_MGCopyAnswer_internal(CFStringRef prop, uint32_t *outErr) {
     if (outErr) *outErr = 0;
     if (prop) {
@@ -231,6 +250,18 @@ static CFTypeRef hook_MGCopyAnswer_internal(CFStringRef prop, uint32_t *outErr) 
             if (strcmp(key, "main-screen-class") == 0) {
                 int32_t sc = 3;
                 return CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &sc);
+            }
+            if (g_hdmi1024Active && orig_MGCopyAnswer_internal &&
+                (strcmp(key, "main-screen-width") == 0 || strcmp(key, "main-screen-height") == 0)) {
+                CFTypeRef real = orig_MGCopyAnswer_internal(prop, outErr);
+                int32_t dim = 0;
+                if (!real || CFGetTypeID(real) != CFNumberGetTypeID() ||
+                    !CFNumberGetValue((CFNumberRef)real, kCFNumberSInt32Type, &dim)) {
+                    return real;
+                }
+                CFRelease(real);
+                dim = panel_dimension_for_hdmi1024(dim);
+                return CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &dim);
             }
             int b = gestalt_override_bool(key);
             if (b == 1) return CFRetain(kCFBooleanTrue);
@@ -345,7 +376,30 @@ static CFIndex hook_IOHIDEventGetIntegerValueWithOptions(IOHIDEventRef event, ui
     return val;
 }
 
+/* One-shot: list what this version's display classes can do, to find where the finished picture could be scaled
+   if the TV has no usable 1024x768 mode. Requested with "ios4atv-switch display probe". */
+#define DISPLAY_PROBE_PATH "/var/mobile/Library/Preferences/com.ios4atv.display.probe"
+
+static void log_display_class_methods(void) {
+    static const char *const classes[] = { "CAWindowServer", "CAWindowServerDisplay", "CADisplay", "CADisplayMode" };
+    if (unlink(DISPLAY_PROBE_PATH) != 0) return;
+    for (size_t c = 0; c < sizeof(classes) / sizeof(classes[0]); c++) {
+        Class cls = objc_getClass(classes[c]);
+        unsigned int count = 0;
+        Method *methods = cls ? class_copyMethodList(cls, &count) : NULL;
+        for (unsigned int i = 0; i < count; i++) {
+            char line[256];
+            const char *types = method_getTypeEncoding(methods[i]);
+            snprintf(line, sizeof(line), "Probe: -[%s %s] %s", classes[c], sel_getName(method_getName(methods[i])),
+                     types ? types : "?");
+            ios4atv_log(line);
+        }
+        free(methods);
+    }
+}
+
 static void init_backboardd_hooks(void) {
+    log_display_class_methods();
     Class clsDisp = objc_getClass("CAWindowServerDisplay");
     if (clsDisp) {
         MSHookMessageEx(clsDisp, sel_registerName("setBlanked:"), (IMP)hook_CAWSD_setBlanked, &orig_CAWSD_setBlanked);
@@ -491,6 +545,19 @@ static void ensure_four_three_pref_checked(void) {
     }
 }
 
+/* Largest scale at which a contentW x contentH iPad screen fits inside the real one with nothing cut off.
+   1280x720: 0.9375 (1024x768) or 0.703125 (768x1024). Real 1024x768 output: 1.0 or 0.75. */
+static float ipad_fit_scale(CGSize screen, CGSize content) {
+    float sx = screen.width / content.width;
+    float sy = screen.height / content.height;
+    return sx < sy ? sx : sy;
+}
+
+/* The iPad artwork and layouts stop at 1024pt; only a longer screen needs the widescreen workarounds. */
+static bool is_wider_than_ipad(CGSize screen) {
+    return screen.width > 1024.0f || screen.height > 1024.0f;
+}
+
 static CGRect hook_UIScreen_bounds(id self, SEL _cmd) {
     ensure_four_three_pref_checked();
     CGRect r = {{0, 0}, {1280, 720}};
@@ -531,17 +598,18 @@ static void hook_UIWindow_makeKeyAndVisible(id self, SEL _cmd) {
     ensure_four_three_pref_checked();
     ((void (*)(id, SEL))orig_UIWindow_makeKeyAndVisible)(self, _cmd);
     if (g_useFourThreeForCurrentProcess) {
-        /* Scale 1024x768 -> 960x720 (0.9375x) or Portrait 768x1024 -> 540x720 (0.703125x) centered inside 1280x720 */
-        float s = g_usePortraitPadForCurrentProcess ? 0.703125f : 0.9375f;
-        CGAffineTransform scale = CGAffineTransformMakeScale(s, s);
-        ((void (*)(id, SEL, CGAffineTransform))objc_msgSend)(self, sel_registerName("setTransform:"), scale);
-        CGPoint center = { 640.0f, 360.0f };
+        /* Shrink the iPad-sized window to fit the real screen, centered (0.9375x on 1280x720, 0.703125x for
+           Portrait Setup). When the real screen already is 1024x768 the scale is 1 and this changes nothing. */
+        CGSize real = { 1280.0f, 720.0f };
         id scr = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIScreen"), sel_registerName("mainScreen"));
         if (scr && orig_UIScreen_bounds) {
-            CGRect cur = ((CGRect (*)(id, SEL))orig_UIScreen_bounds)(scr, sel_registerName("bounds"));
-            center.x = cur.size.width * 0.5f;
-            center.y = cur.size.height * 0.5f;
+            real = ((CGRect (*)(id, SEL))orig_UIScreen_bounds)(scr, sel_registerName("bounds")).size;
         }
+        CGSize content = scr ? hook_UIScreen_bounds(scr, sel_registerName("bounds")).size : (CGSize){ 1024.0f, 768.0f };
+        float s = ipad_fit_scale(real, content);
+        CGAffineTransform scale = CGAffineTransformMakeScale(s, s);
+        ((void (*)(id, SEL, CGAffineTransform))objc_msgSend)(self, sel_registerName("setTransform:"), scale);
+        CGPoint center = { real.width * 0.5f, real.height * 0.5f };
         ((void (*)(id, SEL, CGPoint))objc_msgSend)(self, sel_registerName("setCenter:"), center);
     }
 }
@@ -595,6 +663,11 @@ static void *hook_dlopen(const char *path, int mode) {
 static IMP orig_NavBg_update = NULL;
 static void hook_NavBg_update(id self, SEL _cmd) {
     ((void (*)(id, SEL))orig_NavBg_update)(self, _cmd);
+    id scr = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIScreen"), sel_registerName("mainScreen"));
+    if (scr && orig_UIScreen_bounds &&
+        !is_wider_than_ipad(((CGRect (*)(id, SEL))orig_UIScreen_bounds)(scr, sel_registerName("bounds")).size)) {
+        return; /* Real iPad-sized screen: the stock artwork already fits */
+    }
     id img = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("image"));
     if (!img) {
         int style = ((int (*)(id, SEL))objc_msgSend)(self, sel_registerName("barStyle"));
@@ -614,6 +687,160 @@ static void hook_NavBg_update(id self, SEL _cmd) {
             }
         }
     }
+}
+
+/* =========================================================================
+ * 6. Real 1024x768 HDMI Output (opt-in trial)
+ *
+ * Instead of resizing each app, ask the display itself for 1024x768, so everything lays out on an iPad-sized
+ * screen. Only modes the Apple TV lists for the connected TV are ever requested. SpringBoard does this before
+ * UIKit reads the screen size, using the same CADisplay calls AppleTV.app logs when it picks its own mode.
+ *
+ * DISPLAY_REQUEST_PATH holds "try" (this SpringBoard launch only) or "keep" (every launch). A trial is deleted
+ * before the mode changes, so if the TV shows nothing, restarting SpringBoard goes back to 1280x720.
+ * ========================================================================= */
+
+#define DISPLAY_REQUEST_PATH "/var/mobile/Library/Preferences/com.ios4atv.display"
+#define DISPLAY_ACTIVE_PATH  "/var/mobile/Library/Preferences/com.ios4atv.display.active"
+
+typedef enum { DISPLAY_REQUEST_720P, DISPLAY_REQUEST_TRY, DISPLAY_REQUEST_KEEP } DisplayRequest;
+
+static DisplayRequest read_display_request(const char *path) {
+    char buf[16] = {0};
+    FILE *f = fopen(path, "r");
+    if (!f) return DISPLAY_REQUEST_720P;
+    if (!fgets(buf, sizeof(buf), f)) buf[0] = 0;
+    fclose(f);
+    buf[strcspn(buf, "\r\n")] = 0;
+    if (strcmp(buf, "keep") == 0) return DISPLAY_REQUEST_KEEP;
+    if (strcmp(buf, "try") == 0) {
+        /* A trial that cannot be cleared would come back on every launch, so refuse it. */
+        return unlink(path) == 0 ? DISPLAY_REQUEST_TRY : DISPLAY_REQUEST_720P;
+    }
+    return DISPLAY_REQUEST_720P;
+}
+
+/* Modes describe themselves as "<CADisplayMode 1024 x 768; pixelAspect 1>" */
+static bool mode_description_matches(const char *desc, int width, int height) {
+    char want[48];
+    snprintf(want, sizeof(want), "CADisplayMode %d x %d;", width, height);
+    return desc && strstr(desc, want) != NULL;
+}
+
+static void describe_object(id obj, char *out, size_t outSize) {
+    out[0] = 0;
+    id desc = obj ? ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("description")) : NULL;
+    if (!desc || !CFStringGetCString((CFStringRef)desc, out, (CFIndex)outSize, kCFStringEncodingUTF8)) {
+        snprintf(out, outSize, "(none)");
+    }
+}
+
+static bool object_responds(id obj, const char *sel) {
+    return obj && ((char (*)(id, SEL, SEL))objc_msgSend)(obj, sel_registerName("respondsToSelector:"),
+                                                         sel_registerName(sel));
+}
+
+static id current_display_mode(id display) {
+    return ((id (*)(id, SEL))objc_msgSend)(display, sel_registerName("currentMode"));
+}
+
+static bool display_is_in_mode(id display, int width, int height) {
+    char desc[128];
+    describe_object(current_display_mode(display), desc, sizeof(desc));
+    return mode_description_matches(desc, width, height);
+}
+
+static bool switch_display_mode(id display, int width, int height) {
+    char desc[128], line[192];
+    id modes = ((id (*)(id, SEL))objc_msgSend)(display, sel_registerName("availableModes"));
+    unsigned count = modes ? ((unsigned (*)(id, SEL))objc_msgSend)(modes, sel_registerName("count")) : 0;
+    id wanted = NULL;
+    for (unsigned i = 0; i < count; i++) {
+        id mode = ((id (*)(id, SEL, unsigned))objc_msgSend)(modes, sel_registerName("objectAtIndex:"), i);
+        describe_object(mode, desc, sizeof(desc));
+        if (!wanted && mode_description_matches(desc, width, height)) wanted = mode;
+    }
+    if (!wanted) {
+        snprintf(line, sizeof(line), "Display: %dx%d is not offered for this TV.", width, height);
+        ios4atv_log(line);
+        return false;
+    }
+    ((void (*)(id, SEL, id))objc_msgSend)(display, sel_registerName("setCurrentMode:"), wanted);
+    for (int i = 0; i < 30; i++) { /* HDMI can take a moment to settle; wait up to 3 seconds */
+        if (display_is_in_mode(display, width, height)) {
+            snprintf(line, sizeof(line), "Display: now in %dx%d.", width, height);
+            ios4atv_log(line);
+            return true;
+        }
+        usleep(100000);
+    }
+    describe_object(current_display_mode(display), desc, sizeof(desc));
+    snprintf(line, sizeof(line), "Display: asked for %dx%d but got %s.", width, height, desc);
+    ios4atv_log(line);
+    return false;
+}
+
+static void log_display_modes(id display) {
+    char desc[128], line[192];
+    id modes = ((id (*)(id, SEL))objc_msgSend)(display, sel_registerName("availableModes"));
+    unsigned count = modes ? ((unsigned (*)(id, SEL))objc_msgSend)(modes, sel_registerName("count")) : 0;
+    for (unsigned i = 0; i < count; i++) {
+        id mode = ((id (*)(id, SEL, unsigned))objc_msgSend)(modes, sel_registerName("objectAtIndex:"), i);
+        describe_object(mode, desc, sizeof(desc));
+        snprintf(line, sizeof(line), "Display: TV offers %s", desc);
+        ios4atv_log(line);
+    }
+    describe_object(current_display_mode(display), desc, sizeof(desc));
+    snprintf(line, sizeof(line), "Display: current mode is %s", desc);
+    ios4atv_log(line);
+}
+
+/* SpringBoard only: choose the output mode, then leave a marker so every app launched later knows it. */
+static void apply_display_request(void) {
+    bool wasOurs = unlink(DISPLAY_ACTIVE_PATH) == 0;
+    DisplayRequest request = read_display_request(DISPLAY_REQUEST_PATH);
+
+    Class clsDisplay = objc_getClass("CADisplay");
+    id display = clsDisplay ? ((id (*)(id, SEL))objc_msgSend)((id)clsDisplay, sel_registerName("mainDisplay")) : NULL;
+    if (!object_responds(display, "availableModes") || !object_responds(display, "currentMode") ||
+        !object_responds(display, "setCurrentMode:")) {
+        ios4atv_log("Display: no display mode control here; leaving the output alone.");
+        return;
+    }
+    log_display_modes(display);
+
+    if (request != DISPLAY_REQUEST_720P) {
+        if (switch_display_mode(display, 1024, 768)) {
+            FILE *f = fopen(DISPLAY_ACTIVE_PATH, "w");
+            if (f) {
+                fputs("1024x768\n", f);
+                fclose(f);
+                g_hdmi1024Active = true;
+                return;
+            }
+            ios4atv_log("Display: could not record the 1024x768 mode for apps; undoing it.");
+        }
+    }
+    /* backboardd keeps the last mode when only SpringBoard restarts, so put 720p back after a trial.
+       Never touch a mode that we did not set. */
+    if ((wasOurs || request != DISPLAY_REQUEST_720P) && display_is_in_mode(display, 1024, 768)) {
+        switch_display_mode(display, 1280, 720);
+    }
+}
+
+/* What UIKit ended up with, which is what decides whether the mode alone is enough */
+static IMP orig_SB_didFinishLaunching = NULL;
+static void hook_SB_didFinishLaunching(id self, SEL _cmd, id app) {
+    ((void (*)(id, SEL, id))orig_SB_didFinishLaunching)(self, _cmd, app);
+    id scr = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIScreen"), sel_registerName("mainScreen"));
+    if (!scr) return;
+    CGRect b = ((CGRect (*)(id, SEL))objc_msgSend_stret)(scr, sel_registerName("bounds"));
+    int orientation = object_responds(self, "activeInterfaceOrientation")
+        ? ((int (*)(id, SEL))objc_msgSend)(self, sel_registerName("activeInterfaceOrientation")) : 0;
+    char line[160];
+    snprintf(line, sizeof(line), "Display: Home Screen is %dx%d, orientation %d, 1024x768 output %s.",
+             (int)b.size.width, (int)b.size.height, orientation, g_hdmi1024Active ? "on" : "off");
+    ios4atv_log(line);
 }
 
 __attribute__((constructor))
@@ -672,6 +899,15 @@ static void ios4atv_init(void) {
         MSHookFunction(ldSym, (void *)hook_lockdown_copy_value, (void **)&orig_lockdown_copy_value);
     }
 
+    /* Before anything asks for the screen size */
+    if (strcmp(prog, "SpringBoard") == 0) {
+        void *pool = objc_autoreleasePoolPush();
+        apply_display_request();
+        objc_autoreleasePoolPop(pool);
+    } else {
+        g_hdmi1024Active = access(DISPLAY_ACTIVE_PATH, F_OK) == 0;
+    }
+
     /* Hook MobileGestalt: on iOS 6 armv7, _MGCopyAnswer starts with a 4-byte 'b.w +0' (00 f0 00 b8)
        falling straight into _MGCopyAnswer_internal at +4! Hooking +4 avoids overwriting _MGCopyAnswer_internal! */
     uintptr_t mgAddr = (uintptr_t)MGCopyAnswer;
@@ -725,6 +961,8 @@ static void ios4atv_init(void) {
                             (IMP)hook_SB_noop, &orig_SB_setBacklightZero);
             MSHookMessageEx(clsSB, sel_registerName("setBacklightFactorToZeroAfterDelay"),
                             (IMP)hook_SB_noop, &orig_SB_setBacklightZero);
+            MSHookMessageEx(clsSB, sel_registerName("applicationDidFinishLaunching:"),
+                            (IMP)hook_SB_didFinishLaunching, &orig_SB_didFinishLaunching);
         }
         Class clsAwayView = objc_getClass("SBAwayView");
         if (clsAwayView) {

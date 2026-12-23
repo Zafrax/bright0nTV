@@ -37,12 +37,55 @@ static void detach_if_needed(bool fg) {
     setsid();
 }
 
+/* iOS4aTV.dylib reads the request when SpringBoard starts, and logs what the TV offers and what it chose. */
+#define DISPLAY_REQUEST_PATH "/var/mobile/Library/Preferences/com.ios4atv.display"
+#define DISPLAY_PROBE_PATH   "/var/mobile/Library/Preferences/com.ios4atv.display.probe"
+#define MOBILE_UID 501
+
+static bool write_for_mobile(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
+    if (!f) return false;
+    fprintf(f, "%s\n", text);
+    fclose(f);
+    chmod(path, 0644);
+    chown(path, MOBILE_UID, MOBILE_UID);
+    return true;
+}
+
+static int display_command(const char *what) {
+    if (strcmp(what, "status") == 0) {
+        run_sh("grep -E '\\] (Display|Probe):' /var/mobile/Library/Preferences/ios4atv_debug.log | tail -n 400");
+        return 0;
+    }
+    if (strcmp(what, "probe") == 0) {
+        if (!write_for_mobile(DISPLAY_PROBE_PATH, "1")) return 2;
+        log_msg("[display] Display details will be logged at the next switch into iOS 6.");
+        return 0;
+    }
+    if (strcmp(what, "try") == 0 || strcmp(what, "keep") == 0) {
+        if (!write_for_mobile(DISPLAY_REQUEST_PATH, what)) return 2;
+    } else if (strcmp(what, "720p") == 0) {
+        unlink(DISPLAY_REQUEST_PATH);
+    } else {
+        printf("Usage: ios4atv-switch display <try|keep|720p|status|probe>\n");
+        return 1;
+    }
+    /* Only SpringBoard: restarting backboardd with it can leave a black screen */
+    if (access("/var/mobile/Library/Preferences/com.ios4atv.active", F_OK) == 0) {
+        run_sh("/usr/bin/killall -9 SpringBoard >/dev/null 2>&1");
+        log_msg("[display] Restarting the Home Screen to apply the change.");
+    } else {
+        log_msg("[display] Saved. It applies at the next switch into iOS 6.");
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setuid(0);
     setgid(0);
 
     if (argc < 2) {
-        printf("Usage: %s <ios6|tvos|reset-setup|status> [--fg]\n", argv[0]);
+        printf("Usage: %s <ios6|tvos|reset-setup|status|display> [--fg]\n", argv[0]);
         return 1;
     }
 
@@ -64,6 +107,10 @@ int main(int argc, char **argv) {
         unlink("/var/mobile/Library/Preferences/com.apple.purplebuddy.plist");
         log_msg("[switch] Reset com.apple.purplebuddy.plist so Setup.app runs.");
         return 0;
+    }
+
+    if (strcmp(argv[1], "display") == 0) {
+        return display_command(argc >= 3 ? argv[2] : "");
     }
 
     if (strcmp(argv[1], "ios6") == 0) {
