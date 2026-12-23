@@ -319,6 +319,6 @@ ps aux | grep -E "AppleTV|backboardd|BTServer" | grep -v grep || true
 echo ""
 echo "================================================================"
 echo "  iOS4aTV installation complete!"
-echo "  Select the 'iOS 6' icon on your Apple TV menu to switch into"
+echo "  Select the 'bright0nTV' icon on your Apple TV menu to switch into"
 echo "  iOS 6, and tap the 'bright0nTV' app on iOS 6 to switch back."
 echo "================================================================"

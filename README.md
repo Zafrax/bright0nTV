@@ -7,7 +7,7 @@ Run stock **iOS 6.1.3 (iPad UI)** alongside **Apple TV Software 5.3** on a jailb
 ## Features
 
 - **Instant Live Dual-Boot Switching (No Reboot)**
-  - **Apple TV → iOS 6:** Click the custom **iOS 6** tile right on the Apple TV 5.3 main menu (`iOS6.appliance` + `BRApplianceManager` whitelist bypass).
+  - **Apple TV → iOS 6:** Click the **bright0nTV** tile right on the Apple TV 5.3 main menu (`iOS6.appliance` + `BRApplianceManager` whitelist bypass).
   - **iOS 6 → Apple TV:** Tap the **bright0nTV** app (`SwitchToTV.app`) on the iOS 6 Home Screen.
   - **Brick-Proof Cold-Boot Guard:** A startup guard in `/usr/libexec/cydia/startup` restores `/Applications` and `/System/Library/Fonts` on every power cycle, so unplugging the Apple TV always boots cleanly into stock Apple TV 5.3.
 - **Full Stock iPad iOS 6.1.3 UI & Apps**
@@ -65,13 +65,13 @@ Or specify the Apple TV's IP address directly (and optionally `--with-cydia` to 
 | `--skip-build` | Skip recompiling tweaks/binaries and use existing files in `build/` |
 | `--with-cydia` | Install/upgrade native iOS 6 **Cydia 1.1.30** onto the iOS 6 Home Screen while preserving the cold-boot guard |
 
-When installation completes, your Apple TV main menu will reload with the **iOS 6** icon ready to launch.
+When installation completes, your Apple TV main menu will reload with the **bright0nTV** icon ready to launch.
 
 ---
 
 ## Controls & Usage
 
-- **Switch to iOS 6:** Click the **iOS 6** tile on the Apple TV 5.3 main menu (or via SSH: `/usr/local/bin/ios4atv-switch ios6`).
+- **Switch to iOS 6:** Click the **bright0nTV** tile on the Apple TV 5.3 main menu (or via SSH: `/usr/local/bin/ios4atv-switch ios6`).
 - **Switch back to Apple TV:** Tap the **bright0nTV** app on the iOS 6 Home Screen (or via SSH: `/usr/local/bin/ios4atv-switch tvos`).
 - **Pair a Bluetooth Mouse / Keyboard:**
   - In Apple TV 5.3, go to **Settings → General → Bluetooth**. Bluetooth mice now appear in the list and auto-pair with PIN `0000`.
