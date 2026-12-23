@@ -72,7 +72,7 @@ When installation completes, your Apple TV main menu will reload with the **iOS 
 ## Controls & Usage
 
 - **Switch to iOS 6:** Click the **iOS 6** tile on the Apple TV 5.3 main menu (or via SSH: `/usr/local/bin/ios4atv-switch ios6`).
-- **Switch back to Apple TV:** Tap the **Apple TV** icon on the iOS 6 Home Screen (or via SSH: `/usr/local/bin/ios4atv-switch tvos`).
+- **Switch back to Apple TV:** Tap the **bright0nTV** app on the iOS 6 Home Screen (or via SSH: `/usr/local/bin/ios4atv-switch tvos`).
 - **Pair a Bluetooth Mouse / Keyboard:**
   - In Apple TV 5.3, go to **Settings → General → Bluetooth**. Bluetooth mice now appear in the list and auto-pair with PIN `0000`.
   - In iOS 6, go to **Settings → Bluetooth**.
