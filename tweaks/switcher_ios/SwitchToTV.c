@@ -46,20 +46,22 @@ static id color(const char *name) {
     return ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIColor"), sel_registerName(name));
 }
 
-static id message_label(void) {
-    id label = new_object("UILabel");
-    id font = ((id (*)(id, SEL, float))objc_msgSend)((id)objc_getClass("UIFont"), sel_registerName("boldSystemFontOfSize:"), 28.0f);
-    ((void (*)(id, SEL, id))objc_msgSend)(label, sel_registerName("setText:"), nsstr("Switching to Apple TV\xe2\x80\xa6"));
-    ((void (*)(id, SEL, id))objc_msgSend)(label, sel_registerName("setFont:"), font);
-    ((void (*)(id, SEL, id))objc_msgSend)(label, sel_registerName("setTextColor:"), color("whiteColor"));
-    ((void (*)(id, SEL, id))objc_msgSend)(label, sel_registerName("setBackgroundColor:"), color("blackColor"));
-    ((void (*)(id, SEL, int))objc_msgSend)(label, sel_registerName("setTextAlignment:"), 1 /* NSTextAlignmentCenter */);
-    return label;
+/* The same logo in the same place as the switching screen that iOS4aTV.dylib shows next */
+#define SWITCHING_LOGO "/private/var/ios6/switching-logo.png"
+#define CONTENT_MODE_CENTER 4
+
+static id logo_view(void) {
+    id image = ((id (*)(id, SEL, id))objc_msgSend)((id)objc_getClass("UIImage"), sel_registerName("imageWithContentsOfFile:"), nsstr(SWITCHING_LOGO));
+    id view = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIImageView"), sel_registerName("alloc"));
+    view = ((id (*)(id, SEL, id))objc_msgSend)(view, sel_registerName("initWithImage:"), image);
+    ((void (*)(id, SEL, int))objc_msgSend)(view, sel_registerName("setContentMode:"), CONTENT_MODE_CENTER);
+    ((void (*)(id, SEL, id))objc_msgSend)(view, sel_registerName("setBackgroundColor:"), color("blackColor"));
+    return view;
 }
 
 static void switch_to_apple_tv(void) {
     if (fork() == 0) {
-        sleep(1); /* long enough to see the message */
+        sleep(1); /* long enough to see the logo */
         execl("/usr/local/bin/ios4atv-switch", "ios4atv-switch", "tvos", (char *)NULL);
         _exit(1);
     }
@@ -76,7 +78,7 @@ static char app_didFinishLaunching(id self, SEL _cmd, id app, id opts) {
     g_window = ((id (*)(id, SEL, CGRect))objc_msgSend)(g_window, sel_registerName("initWithFrame:"), bounds);
 
     id controller = new_object("UIViewController");
-    ((void (*)(id, SEL, id))objc_msgSend)(controller, sel_registerName("setView:"), message_label());
+    ((void (*)(id, SEL, id))objc_msgSend)(controller, sel_registerName("setView:"), logo_view());
     ((void (*)(id, SEL, id))objc_msgSend)(g_window, sel_registerName("setRootViewController:"), controller);
     ((void (*)(id, SEL))objc_msgSend)(g_window, sel_registerName("makeKeyAndVisible"));
     switch_to_apple_tv();

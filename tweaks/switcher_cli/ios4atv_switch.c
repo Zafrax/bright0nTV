@@ -40,6 +40,8 @@ static void detach_if_needed(bool fg) {
 /* iOS4aTV.dylib reads the request when SpringBoard starts, and logs what the TV offers and what it chose. */
 #define DISPLAY_REQUEST_PATH "/var/mobile/Library/Preferences/com.ios4atv.display"
 #define DISPLAY_PROBE_PATH   "/var/mobile/Library/Preferences/com.ios4atv.display.probe"
+/* iOS4aTV.dylib in the next backboardd finds this, removes it and shows our logo until the new screen draws. */
+#define SWITCHING_MARKER "/var/mobile/Library/Preferences/com.ios4atv.switching"
 #define MOBILE_UID 501
 
 static bool write_for_mobile(const char *path, const char *text) {
@@ -170,6 +172,7 @@ int main(int argc, char **argv) {
         run_sh("/bin/launchctl load /private/var/ios6/daemons_live/*.plist >/dev/null 2>&1");
 
         /* 8. Restart backboardd & lsd so backboardd launches SpringBoard immediately */
+        write_for_mobile(SWITCHING_MARKER, "ios6");
         run_sh("/usr/bin/killall -9 AppleTV lsd backboardd >/dev/null 2>&1");
         log_msg("[switch] Live switch to Stock iOS 6 complete!");
         return 0;
@@ -213,6 +216,7 @@ int main(int argc, char **argv) {
         sync();
 
         run_sh("/bin/launchctl load /System/Library/LaunchDaemons/com.apple.frontrow.plist >/dev/null 2>&1");
+        write_for_mobile(SWITCHING_MARKER, "tvos");
         run_sh("/usr/bin/killall -9 SpringBoard Setup SwitchToTV lsd backboardd >/dev/null 2>&1");
         log_msg("[switch] Live switch to Apple TV 5.3 complete!");
         return 0;

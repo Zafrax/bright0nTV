@@ -1752,8 +1752,204 @@ static void hook_SB_didFinishLaunching(id self, SEL _cmd, id app) {
     ios4atv_log(line);
 }
 
+/* =========================================================================
+ * Switching screen: our logo on black while backboardd restarts between Apple TV and iOS 6
+ *
+ * ios4atv-switch leaves a marker just before it restarts backboardd. The new backboardd removes it first, so a problem
+ * here can only happen once, then draws the logo below every other window, like Apple's own boot logo. The Home Screen
+ * or the Apple TV menu covers it as soon as it draws.
+ * ========================================================================= */
+
+#define SWITCHING_MARKER "/var/mobile/Library/Preferences/com.ios4atv.switching"
+#define SWITCHING_LOGO   "/private/var/ios6/switching-logo.png"
+#define SWITCHING_TICK 0.1
+#define SWITCHING_WAIT_TICKS 100 /* 10 s for the display to come up */
+#define SWITCHING_SHOW_TICKS 200 /* 20 s, longer than a switch takes */
+#define SWITCHING_LEVEL -3000.0f /* the same as Apple's */
+
+typedef struct __CFRunLoopTimer *CFRunLoopTimerRef;
+typedef void (*CFRunLoopTimerCallBack)(CFRunLoopTimerRef timer, void *info);
+extern CFRunLoopTimerRef CFRunLoopTimerCreate(CFAllocatorRef allocator, double fireDate, double interval, uint32_t flags,
+                                              CFIndex order, CFRunLoopTimerCallBack callout, void *context);
+extern void CFRunLoopAddTimer(CFRunLoopRef rl, CFRunLoopTimerRef timer, CFStringRef mode);
+extern void CFRunLoopTimerInvalidate(CFRunLoopTimerRef timer);
+extern double CFAbsoluteTimeGetCurrent(void);
+extern void *CGDataProviderCreateWithCFData(CFDataRef data);
+extern void *CGImageCreateWithPNGDataProvider(void *provider, const float *decode, bool interpolate, int intent);
+extern size_t CGImageGetWidth(void *image);
+extern size_t CGImageGetHeight(void *image);
+extern void *CGColorSpaceCreateDeviceRGB(void);
+extern void *CGColorCreate(void *space, const float *components);
+
+static id g_switchingContext = NULL, g_switchingRoot = NULL, g_switchingPicture = NULL;
+static CGSize g_switchingPictureSize, g_switchingScreen;
+
+static id send(id obj, const char *selector) {
+    return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName(selector));
+}
+
+static void transaction(const char *selector) {
+    send((id)objc_getClass("CATransaction"), selector);
+}
+
+/* The size of the picture sent to the TV, or 0x0 while the display isn't up. */
+static CGSize output_size(void) {
+    CGSize none = {0, 0};
+    id server = (id)objc_getClass("CAWindowServer");
+    if (server) server = send(server, "serverIfRunning");
+    id displays = server ? send(server, "displays") : NULL;
+    if (!displays || ((unsigned (*)(id, SEL))objc_msgSend)(displays, sel_registerName("count")) == 0) return none;
+    id display = ((id (*)(id, SEL, unsigned))objc_msgSend)(displays, sel_registerName("objectAtIndex:"), 0);
+    return ((CGRect (*)(id, SEL))objc_msgSend_stret)(display, sel_registerName("bounds")).size;
+}
+
+static void set_frame(id layer, float x, float y, float width, float height) {
+    CGRect frame = {{x, y}, {width, height}};
+    ((void (*)(id, SEL, CGRect))objc_msgSend)(layer, sel_registerName("setFrame:"), frame);
+}
+
+static void place_switching_logo(CGSize screen) {
+    g_switchingScreen = screen;
+    set_frame(g_switchingRoot, 0, 0, screen.width, screen.height);
+    set_frame(g_switchingPicture, (float)(int)((screen.width - g_switchingPictureSize.width) / 2),
+              (float)(int)((screen.height - g_switchingPictureSize.height) / 2),
+              g_switchingPictureSize.width, g_switchingPictureSize.height);
+}
+
+static id number(float value) {
+    return ((id (*)(id, SEL, float))objc_msgSend)((id)objc_getClass("NSNumber"), sel_registerName("numberWithFloat:"), value);
+}
+
+/* A slow pulse, so it doesn't look frozen */
+static void pulse(id layer) {
+    CFStringRef key = make_cfstr("opacity");
+    id animation = ((id (*)(id, SEL, id))objc_msgSend)((id)objc_getClass("CABasicAnimation"),
+                                                       sel_registerName("animationWithKeyPath:"), (id)key);
+    ((void (*)(id, SEL, id))objc_msgSend)(animation, sel_registerName("setFromValue:"), number(1.0f));
+    ((void (*)(id, SEL, id))objc_msgSend)(animation, sel_registerName("setToValue:"), number(0.45f));
+    ((void (*)(id, SEL, double))objc_msgSend)(animation, sel_registerName("setDuration:"), 1.2);
+    ((void (*)(id, SEL, char))objc_msgSend)(animation, sel_registerName("setAutoreverses:"), 1);
+    ((void (*)(id, SEL, float))objc_msgSend)(animation, sel_registerName("setRepeatCount:"), 1000.0f);
+    ((void (*)(id, SEL, id, id))objc_msgSend)(layer, sel_registerName("addAnimation:forKey:"), animation, (id)key);
+    CFRelease(key);
+}
+
+static void *read_switching_logo(void) {
+    CFStringRef path = make_cfstr(SWITCHING_LOGO);
+    id data = ((id (*)(id, SEL, id))objc_msgSend)((id)objc_getClass("NSData"), sel_registerName("dataWithContentsOfFile:"), (id)path);
+    CFRelease(path);
+    void *provider = data ? CGDataProviderCreateWithCFData((CFDataRef)data) : NULL;
+    if (!provider) return NULL;
+    void *image = CGImageCreateWithPNGDataProvider(provider, NULL, true, 0);
+    CFRelease(provider);
+    return image;
+}
+
+static id switching_context_options(void) {
+    id options = send((id)objc_getClass("NSMutableDictionary"), "dictionary");
+    CFStringRef *ignoresTouches = (CFStringRef *)dlsym((void *)(intptr_t)(-2), "kCAContextIgnoresHitTest");
+    if (ignoresTouches && *ignoresTouches) {
+        ((void (*)(id, SEL, id, id))objc_msgSend)(options, sel_registerName("setObject:forKey:"),
+                                                  (id)kCFBooleanTrue, (id)*ignoresTouches);
+    }
+    return options;
+}
+
+static bool draw_switching_logo(CGSize screen) {
+    id contextClass = (id)objc_getClass("CAContext"), layerClass = (id)objc_getClass("CALayer");
+    if (!contextClass || !layerClass || !objc_getClass("CATransaction") || !objc_getClass("CABasicAnimation")) return false;
+    void *image = read_switching_logo();
+    if (!image) return false;
+
+    transaction("begin");
+    g_switchingPictureSize.width = (float)CGImageGetWidth(image);
+    g_switchingPictureSize.height = (float)CGImageGetHeight(image);
+    g_switchingPicture = send(send(layerClass, "alloc"), "init");
+    ((void (*)(id, SEL, void *))objc_msgSend)(g_switchingPicture, sel_registerName("setContents:"), image);
+    CFRelease(image);
+
+    const float black[4] = {0, 0, 0, 1};
+    void *space = CGColorSpaceCreateDeviceRGB();
+    void *color = CGColorCreate(space, black);
+    g_switchingRoot = send(send(layerClass, "alloc"), "init");
+    ((void (*)(id, SEL, void *))objc_msgSend)(g_switchingRoot, sel_registerName("setBackgroundColor:"), color);
+    CFRelease(color);
+    CFRelease(space);
+    ((void (*)(id, SEL, id))objc_msgSend)(g_switchingRoot, sel_registerName("addSublayer:"), g_switchingPicture);
+    place_switching_logo(screen);
+    pulse(g_switchingPicture);
+
+    g_switchingContext = ((id (*)(id, SEL, id))objc_msgSend)(contextClass, sel_registerName("localContextWithOptions:"),
+                                                             switching_context_options());
+    if (g_switchingContext) {
+        g_switchingContext = send(g_switchingContext, "retain");
+        ((void (*)(id, SEL, id))objc_msgSend)(g_switchingContext, sel_registerName("setLayer:"), g_switchingRoot);
+        ((void (*)(id, SEL, float))objc_msgSend)(g_switchingContext, sel_registerName("setLevel:"), SWITCHING_LEVEL);
+    }
+    transaction("commit");
+    return g_switchingContext != NULL;
+}
+
+static void remove_switching_logo(void) {
+    transaction("begin");
+    ((void (*)(id, SEL, id))objc_msgSend)(g_switchingContext, sel_registerName("setLayer:"), NULL);
+    send(g_switchingContext, "release");
+    send(g_switchingPicture, "release");
+    send(g_switchingRoot, "release");
+    transaction("commit");
+    g_switchingContext = g_switchingPicture = g_switchingRoot = NULL;
+}
+
+static void switching_tick(CFRunLoopTimerRef timer, void *info) {
+    (void)info;
+    static int waited = 0, shown = 0;
+    void *pool = objc_autoreleasePoolPush();
+    CGSize screen = output_size();
+    bool up = screen.width > 0 && screen.height > 0;
+    if (!g_switchingContext) {
+        if (up) {
+            if (!draw_switching_logo(screen)) {
+                ios4atv_log("Switching: couldn't draw the logo.");
+                CFRunLoopTimerInvalidate(timer);
+            } else {
+                char line[96];
+                snprintf(line, sizeof(line), "Switching: showing the logo on %dx%d.", (int)screen.width, (int)screen.height);
+                ios4atv_log(line);
+            }
+        } else if (++waited >= SWITCHING_WAIT_TICKS) {
+            ios4atv_log("Switching: the display never came up for the logo.");
+            CFRunLoopTimerInvalidate(timer);
+        }
+    } else if (++shown >= SWITCHING_SHOW_TICKS) {
+        remove_switching_logo();
+        CFRunLoopTimerInvalidate(timer);
+    } else if (up && (screen.width != g_switchingScreen.width || screen.height != g_switchingScreen.height)) {
+        /* iOS 6 changed the resolution */
+        transaction("begin");
+        ((void (*)(id, SEL, char))objc_msgSend)((id)objc_getClass("CATransaction"), sel_registerName("setDisableActions:"), 1);
+        place_switching_logo(screen);
+        transaction("commit");
+    }
+    objc_autoreleasePoolPop(pool);
+}
+
+static void init_switching_screen(void) {
+    if (access(SWITCHING_MARKER, F_OK) != 0) return;
+    if (unlink(SWITCHING_MARKER) != 0) return; /* never risk drawing it on every start */
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + SWITCHING_TICK,
+                                                   SWITCHING_TICK, 0, 0, switching_tick, NULL);
+    if (!timer) return;
+    CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+    CFRelease(timer);
+}
+
 __attribute__((constructor))
 static void ios4atv_init(void) {
+    /* In both modes: this is the one thing backboardd also does for the Apple TV software */
+    if (getprogname() && strcmp(getprogname(), "backboardd") == 0) {
+        init_switching_screen();
+    }
+
     /* Only activate when booted into iOS 6 mode! (Stored in Preferences so Seatbelt always permits read!) */
     if (access("/var/mobile/Library/Preferences/com.ios4atv.active", F_OK) != 0) {
         return;
