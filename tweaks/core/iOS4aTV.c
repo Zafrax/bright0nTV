@@ -81,6 +81,9 @@ extern Method class_getInstanceMethod(Class cls, SEL name);
 extern SEL method_getName(Method m);
 extern const char *method_getTypeEncoding(Method m);
 extern const char *sel_getName(SEL sel);
+extern const char *class_getName(Class cls);
+extern Class object_getClass(id obj);
+extern void *object_getInstanceVariable(id obj, const char *name, void **outValue);
 extern bool class_addMethod(Class cls, SEL name, IMP imp, const char *types);
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
@@ -920,7 +923,6 @@ static void hook_SBAwayView_setDimmed(id self, SEL _cmd, char dimmed) {
    can't start until it is, so start it a moment later. Only when idle: a Lock button press stays on the Lock Screen. */
 #define PICTURE_FRAME "PictureFramePlugin"
 #define PICTURE_FRAME_DELAY 2.0
-#define PICTURE_FRAME_CHECK_DELAY 3.0
 static bool g_idleLock = false;
 
 static void perform_later(id self, const char *selector, double delay) {
@@ -952,8 +954,44 @@ static bool picture_frame_showing(id self, id awayView) {
     return name && ((char (*)(id, SEL, id))objc_msgSend)(name, sel_registerName("isEqualToString:"), picture_frame_name());
 }
 
+static bool responds(id obj, const char *selector) {
+    return obj && ((char (*)(id, SEL, SEL))objc_msgSend)(obj, sel_registerName("respondsToSelector:"),
+                                                         sel_registerName(selector));
+}
+
+/* How far Picture Frame got: whether its code loaded, whether the Lock Screen took it, whether it is ready to be shown,
+   and how many photos it found. */
+static void log_picture_frame(id self, const char *when) {
+    static CFStringRef bundle = NULL;
+    if (!bundle) bundle = make_cfstr(PICTURE_FRAME ".lockbundle");
+    id manager = (id)objc_getClass("SBPluginManager");
+    if (responds(manager, "sharedInstance")) {
+        manager = ((id (*)(id, SEL))objc_msgSend)(manager, sel_registerName("sharedInstance"));
+    }
+    id loaded = responds(manager, "loadPluginNamed:")
+        ? ((id (*)(id, SEL, id))objc_msgSend)(manager, sel_registerName("loadPluginNamed:"), (id)bundle) : NULL;
+
+    void *plugins = NULL;
+    object_getInstanceVariable(self, "_awayViewPluginControllers", &plugins);
+    id plugin = responds((id)plugins, "objectForKey:")
+        ? ((id (*)(id, SEL, id))objc_msgSend)((id)plugins, sel_registerName("objectForKey:"), picture_frame_name()) : NULL;
+    int ready = responds(plugin, "viewCanBeDisplayed") ? ask_bool(plugin, "viewCanBeDisplayed") : -1;
+    int photos = -1;
+    if (responds(plugin, "_assetsForPictureFrame")) {
+        id assets = ((id (*)(id, SEL))objc_msgSend)(plugin, sel_registerName("_assetsForPictureFrame"));
+        photos = responds(assets, "count") ? ((int (*)(id, SEL))objc_msgSend)(assets, sel_registerName("count")) : 0;
+    }
+    id awayView = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("awayView"));
+    char msg[256];
+    snprintf(msg, sizeof(msg), "Idle: Picture Frame %s: loaded %s, plugin %s, ready %d, photos %d, showing %d.", when,
+             loaded ? class_getName((Class)loaded) : "no", plugin ? class_getName(object_getClass(plugin)) : "none",
+             ready, photos, picture_frame_showing(self, awayView));
+    ios4atv_log(msg);
+}
+
 static void away_start_picture_frame(id self, SEL _cmd) {
     (void)_cmd;
+    g_idleLock = false; /* a later alert that dims the screen isn't idling */
     if (!ask_bool(self, "isLocked")) return; /* also keeps awayView from making a new view */
     id awayView = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("awayView"));
     bool passcode = ask_bool(awayView, "isShowingDeviceLock");
@@ -966,15 +1004,15 @@ static void away_start_picture_frame(id self, SEL _cmd) {
     if (!awayView || passcode || !available || showing) return;
     /* Not the slideshow button's own action, which turns a running Picture Frame off */
     ((void (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("enableLockScreenBundleWithName:"), picture_frame_name());
-    perform_later(self, "bright0nCheckPictureFrame", PICTURE_FRAME_CHECK_DELAY);
+    log_picture_frame(self, "asked");
+    perform_later(self, "bright0nCheckPictureFrame", 3.0);
+    perform_later(self, "bright0nCheckPictureFrame", 8.0);
+    perform_later(self, "bright0nCheckPictureFrame", 15.0);
 }
 
 static void away_check_picture_frame(id self, SEL _cmd) {
     (void)_cmd;
-    if (!ask_bool(self, "isLocked")) return;
-    id awayView = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("awayView"));
-    ios4atv_log(picture_frame_showing(self, awayView) ? "Idle: Picture Frame started."
-                                                      : "Idle: Picture Frame did NOT start.");
+    if (ask_bool(self, "isLocked")) log_picture_frame(self, "check");
 }
 
 /* Called for every lock. `automatically` is only set when the idle timer did it. */
