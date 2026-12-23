@@ -1,10 +1,14 @@
-# bright0nTV
+# bright0nTV ㅤㅤㅤ <img src="build/SwitchToTV.app/Icon-72.png" width="40" height="40" alt="bright0nTV icon">
 
-<img src="build/SwitchToTV.app/Icon-72.png" width="72" height="72" alt="bright0nTV icon">
+
 
 Run stock **iOS 6.1.3 (iPad UI)** alongside **Apple TV Software 5.3** on a jailbroken **Apple TV 2nd Generation (`AppleTV2,1` / `K66AP`, build `10B809`)** — with **instant live switching** (no reboot, no boot-chain modifications) and a cold-boot safety guard that always boots cleanly into stock Apple TV on power cycle.
 
----
+NOTICE : this is (if not very noticeable already) vibecoded, I personally have tested all of this code, but currently do not know how to write any of this and could be unstable in places I haven't tested. at worst all you should need is a restore if things go bad. 
+
+also if you're curious on how I came up on the name I simply searched up the codename of iOS 6.1.x and slapped on tv so there you go.
+
+**use at your own risk.**
 
 ## Features
 
