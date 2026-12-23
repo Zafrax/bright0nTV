@@ -69,6 +69,13 @@ extern const char *getprogname(void);
 extern void syslog(int priority, const char *message, ...);
 extern void *dlopen(const char *path, int mode);
 extern void *dlsym(void *handle, const char *symbol);
+typedef struct {
+    const char *dli_fname;
+    void *dli_fbase;
+    const char *dli_sname;
+    void *dli_saddr;
+} Dl_info;
+extern int dladdr(const void *address, Dl_info *info);
 extern void MSHookFunction(void *symbol, void *replace, void **result);
 extern void MSHookMessageEx(Class _class, SEL message, IMP hook, IMP *old);
 
@@ -677,6 +684,25 @@ static void hook_SBAway_dimScreen(id self, SEL _cmd, char animated) {
     }
 }
 
+/* MouseSupport unlocks the Lock Screen on any mouse click, with the sound off. Ignore those two calls, so the click
+   reaches the slider like a finger would. Everything else that unlocks (Home button, SpringBoard itself) still works. */
+static bool is_mousesupport_address(const void *address) {
+    Dl_info info;
+    return dladdr(address, &info) && info.dli_fname && strstr(info.dli_fname, "/MouseSupport.dylib");
+}
+
+static IMP orig_SBAway_attemptUnlock = NULL;
+static int hook_SBAway_attemptUnlock(id self, SEL _cmd) {
+    if (is_mousesupport_address(__builtin_return_address(0))) return 0;
+    return ((int (*)(id, SEL))orig_SBAway_attemptUnlock)(self, _cmd);
+}
+
+static IMP orig_SBAway_unlockWithSound = NULL;
+static int hook_SBAway_unlockWithSound(id self, SEL _cmd, char sound) {
+    if (is_mousesupport_address(__builtin_return_address(0))) return 0;
+    return ((int (*)(id, SEL, char))orig_SBAway_unlockWithSound)(self, _cmd, sound);
+}
+
 /* Per-app 4:3 (1024x768 -> 960x720, or Portrait 768x1024 -> 540x720 for Setup.app) compatibility mode */
 static bool g_checkedFourThreePref = false;
 static bool g_useFourThreeForCurrentProcess = false;
@@ -1254,6 +1280,10 @@ static void ios4atv_init(void) {
         if (clsAway) {
             MSHookMessageEx(clsAway, sel_registerName("dimScreen:"),
                             (IMP)hook_SBAway_dimScreen, &orig_SBAway_dimScreen);
+            MSHookMessageEx(clsAway, sel_registerName("attemptUnlock"),
+                            (IMP)hook_SBAway_attemptUnlock, &orig_SBAway_attemptUnlock);
+            MSHookMessageEx(clsAway, sel_registerName("unlockWithSound:"),
+                            (IMP)hook_SBAway_unlockWithSound, &orig_SBAway_unlockWithSound);
         }
         ios4atv_log("Initialized iOS4aTV hooks inside SpringBoard.");
     } else if (strcmp(prog, "installd") != 0) {

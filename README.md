@@ -84,6 +84,8 @@ When installation completes, your Apple TV main menu will reload with the **iOS 
   /usr/local/bin/ios4atv-switch display status  # what the TV offers and what was chosen
   ```
 
+  The Home Screen, apps and keyboard then lay out in landscape. If the picture is upside down, write `90` to `/var/mobile/Library/Preferences/com.ios4atv.display.rotation`; write `off` there to leave iOS in portrait. Either takes effect at the next restart of `SpringBoard`.
+
   If the picture disappears, run `display 720p`, or unplug the power to return to stock Apple TV. If the picture is stretched, set the TV's aspect ratio to 4:3.
 
 ---
