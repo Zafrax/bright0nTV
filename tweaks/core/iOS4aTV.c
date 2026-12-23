@@ -1991,6 +1991,52 @@ static void init_switching_screen(void) {
     CFRelease(timer);
 }
 
+/* Temporary: clicks on the left list in Settings reach the page on the right. Log what is under each click, and once
+   where every view is (classes and frames only, no contents). */
+#define TOUCH_LOG_LIMIT 40
+#define VIEW_TREE_DEPTH 14
+static IMP orig_UIWindow_sendEvent = NULL;
+
+static CGRect frame_in_window(id view) {
+    CGRect bounds = ((CGRect (*)(id, SEL))objc_msgSend_stret)(view, sel_registerName("bounds"));
+    return ((CGRect (*)(id, SEL, CGRect, id))objc_msgSend_stret)(view, sel_registerName("convertRect:toView:"), bounds, NULL);
+}
+
+static void log_view(id view, int depth) {
+    CGRect f = frame_in_window(view);
+    char line[256];
+    snprintf(line, sizeof(line), "Touch: %*s%s %p {%d,%d %dx%d}%s%s", depth, "", class_getName(object_getClass(view)), (void *)view,
+             (int)f.origin.x, (int)f.origin.y, (int)f.size.width, (int)f.size.height,
+             ask_bool(view, "isHidden") ? " hidden" : "", ask_bool(view, "isUserInteractionEnabled") ? "" : " no-touch");
+    ios4atv_log(line);
+}
+
+static void log_view_tree(id view, int depth) {
+    log_view(view, depth);
+    if (depth >= VIEW_TREE_DEPTH) return;
+    id children = send(view, "subviews");
+    unsigned count = children ? ((unsigned (*)(id, SEL))objc_msgSend)(children, sel_registerName("count")) : 0;
+    for (unsigned i = 0; i < count; i++) {
+        log_view_tree(((id (*)(id, SEL, unsigned))objc_msgSend)(children, sel_registerName("objectAtIndex:"), i), depth + 1);
+    }
+}
+
+static void hook_UIWindow_sendEvent(id self, SEL _cmd, id event) {
+    static int logged = 0;
+    id touch = logged < TOUCH_LOG_LIMIT && responds(event, "allTouches") ? send(send(event, "allTouches"), "anyObject") : NULL;
+    if (touch && ((int (*)(id, SEL))objc_msgSend)(touch, sel_registerName("phase")) == 0 /* began */) {
+        CGPoint at = ((CGPoint (*)(id, SEL, id))objc_msgSend_stret)(touch, sel_registerName("locationInView:"), NULL);
+        CGRect window = ((CGRect (*)(id, SEL))objc_msgSend_stret)(self, sel_registerName("bounds"));
+        char line[160];
+        snprintf(line, sizeof(line), "Touch: at %d,%d in %s %dx%d", (int)at.x, (int)at.y, class_getName(object_getClass(self)),
+                 (int)window.size.width, (int)window.size.height);
+        ios4atv_log(line);
+        for (id view = send(touch, "view"); view; view = send(view, "superview")) log_view(view, 1);
+        if (logged++ == 0) log_view_tree(self, 0);
+    }
+    ((void (*)(id, SEL, id))orig_UIWindow_sendEvent)(self, _cmd, event);
+}
+
 __attribute__((constructor))
 static void ios4atv_init(void) {
     /* In both modes: this is the one thing backboardd also does for the Apple TV software */
@@ -2112,6 +2158,10 @@ static void ios4atv_init(void) {
 
     if (strcmp(prog, "Preferences") == 0) {
         init_settings_page();
+        Class clsWindow = objc_getClass("UIWindow");
+        if (clsWindow) {
+            MSHookMessageEx(clsWindow, sel_registerName("sendEvent:"), (IMP)hook_UIWindow_sendEvent, &orig_UIWindow_sendEvent);
+        }
     }
 
     Class clsUIDevice = objc_getClass("UIDevice");
