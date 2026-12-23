@@ -32,7 +32,7 @@ Run stock **iOS 6.1.3 (iPad UI)** alongside **Apple TV Software 5.3** on a jailb
 
 ## Requirements
 
-1. **Apple TV 2nd Generation (`AppleTV2,1`)** on **Apple TV Software 5.3 (iOS 6.1.4, build `10B809`)**, jailbroken (e.g., Seas0nPass) with:
+1. **Apple TV 2nd Generation (`AppleTV2,1`)** on **Apple TV Software 5.3 (iOS 6.1.4, build `10B809`)**, jailbroken with [Legacy iOS Kit](https://github.com/LukeZGD/Legacy-iOS-Kit), with these packages:
    - **OpenSSH** (`root` password `alpine` by default, or an SSH key)
    - **Cydia Substrate** (`mobilesubstrate`)
    - **Link Identity Editor** (`ldid`)
