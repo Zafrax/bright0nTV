@@ -5,7 +5,7 @@
 	<key>FRApplianceIdentifier</key>
 	<string>com.apple.frontrow.appliance.ios6</string>
 	<key>FRApplianceName</key>
-	<string>iOS 6</string>
+	<string>bright0nTV</string>
 	<key>FRPrincipalClass</key>
 	<string>iOS6Appliance</string>
 	<key>FRAppliancePreferedOrderValue</key>

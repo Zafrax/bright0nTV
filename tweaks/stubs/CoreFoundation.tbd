@@ -18,7 +18,8 @@ exports:
                    _CFMessagePortCreateLocal, _CFMessagePortCreateRemote,
                    _CFMessagePortSendRequest, _CFMessagePortIsValid, _CFMessagePortInvalidate,
                    _CFMessagePortCreateRunLoopSource, _CFRunLoopGetCurrent, _CFRunLoopGetMain,
-                   _CFRunLoopAddSource, _kCFRunLoopCommonModes, _kCFRunLoopDefaultMode,
+                   _CFRunLoopAddSource, _CFRunLoopAddTimer, _CFRunLoopTimerCreate, _CFRunLoopTimerInvalidate,
+                   _CFAbsoluteTimeGetCurrent, _kCFRunLoopCommonModes, _kCFRunLoopDefaultMode,
                    _CFGetTypeID, _CFStringGetTypeID, _CFNumberGetTypeID, _CFDataGetTypeID,
                    _CFBooleanGetTypeID, _CFBooleanGetValue, _CFRetain, _CFRelease ]
 ...

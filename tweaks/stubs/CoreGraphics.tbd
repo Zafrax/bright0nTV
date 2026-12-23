@@ -6,5 +6,7 @@ exports:
   - targets:     [ armv7-ios ]
     symbols:     [ _CGAffineTransformIdentity, _CGAffineTransformMakeScale,
                    _CGAffineTransformMakeTranslation, _CGAffineTransformConcat,
-                   _CGRectZero ]
+                   _CGRectZero, _CGDataProviderCreateWithCFData,
+                   _CGImageCreateWithPNGDataProvider, _CGImageGetWidth, _CGImageGetHeight,
+                   _CGColorSpaceCreateDeviceRGB, _CGColorCreate ]
 ...

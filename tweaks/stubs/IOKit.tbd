@@ -5,5 +5,6 @@ install-name:    '/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit'
 exports:
   - targets:     [ armv7-ios ]
     symbols:     [ _IOHIDUserDeviceCreate, _IOHIDUserDeviceHandleReport,
-                   _IOHIDUserDeviceScheduleWithRunLoop ]
+                   _IOHIDUserDeviceScheduleWithRunLoop,
+                   _IOHIDUserDeviceRegisterSetReportCallback ]
 ...
