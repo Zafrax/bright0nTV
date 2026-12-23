@@ -1469,8 +1469,8 @@ static void init_landscape_hooks(bool isSpringBoard) {
 /* What UIKit ended up with, which is what decides whether the mode alone is enough */
 /* Scrolling with a Magic Mouse: BTMouseEnabler sends how far the finger slid, and this drags a finger on the screen from
    the MouseSupport pointer, through the same libhidsupport calls MouseSupport clicks with. The pointer stays put. */
-static void (*fn_hid_button_down)(uint16_t button) = NULL;
-static void (*fn_hid_button_up)(uint16_t button) = NULL;
+/* A nonzero button is a finger down or moving, 0 lifts it. (hid_inject_button_down is not for touches: it presses the
+   hardware buttons, 0 being Home.) */
 static void (*fn_hid_abs_move)(uint16_t button, float x, float y) = NULL;
 static bool g_scrolling = false;
 static CGPoint g_scrollPoint;
@@ -1482,7 +1482,6 @@ static float clamp_to(float value, float size) {
 static void end_scroll(void) {
     if (!g_scrolling) return;
     g_scrolling = false;
-    fn_hid_button_up(0);
     fn_hid_abs_move(0, g_scrollPoint.x, g_scrollPoint.y);
 }
 
@@ -1508,8 +1507,6 @@ static bool pointer_location(CGPoint *out) {
 static void begin_scroll(CGPoint from) {
     end_scroll();
     g_scrollPoint = from;
-    fn_hid_abs_move(0, from.x, from.y);
-    fn_hid_button_down(0);
     fn_hid_abs_move(1, from.x, from.y);
     g_scrolling = true;
 }
@@ -1594,10 +1591,8 @@ static CFDataRef scroll_message(CFMessagePortRef port, int32_t msgid, CFDataRef 
 static void init_scrolling(void) {
     void *lib = dlopen("/usr/local/lib/libhidsupport.dylib", 1);
     if (!lib) return;
-    fn_hid_button_down = (void (*)(uint16_t))dlsym(lib, "hid_inject_button_down");
-    fn_hid_button_up = (void (*)(uint16_t))dlsym(lib, "hid_inject_button_up");
     fn_hid_abs_move = (void (*)(uint16_t, float, float))dlsym(lib, "hid_inject_mouse_abs_move");
-    if (!fn_hid_button_down || !fn_hid_button_up || !fn_hid_abs_move) return;
+    if (!fn_hid_abs_move) return;
     CFStringRef name = make_cfstr(SCROLL_PORT_NAME);
     CFMessagePortRef port = CFMessagePortCreateLocal(kCFAllocatorDefault, name, scroll_message, NULL, NULL);
     CFRelease(name);

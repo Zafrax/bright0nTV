@@ -57,7 +57,7 @@
 			<string>PSButtonCell</string>
 			<key>label</key>
 			<string>Re-run iOS 6 Setup</string>
-			<key>action</key>
+			<key>confirmationAction</key>
 			<string>bright0nRerunSetup:</string>
 			<key>confirmation</key>
 			<dict>

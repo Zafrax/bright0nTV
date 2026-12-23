@@ -562,7 +562,7 @@ static IOReturn hook_IOHIDUserDeviceHandleReport(IOHIDUserDeviceRef device, cons
                         }
                         dx = (int16_t)sign_extend((uint32_t)report[1] | (uint32_t)(report[3] & 0x0c) << 6, 10);
                         dy = (int16_t)sign_extend((uint32_t)report[2] | (uint32_t)(report[3] & 0x30) << 4, 10);
-                        buttons = report[3] & 0x03;
+                        buttons = report[3] & 0x01; /* the main button; see below */
                         bool moved = dx > 1 || dx < -1 || dy > 1 || dy < -1;
                         if (track_fingers(report + 6, (int)(reportLength - 6) / 8, moved, buttons)) {
                             dx = dy = 0;
@@ -605,6 +605,10 @@ static IOReturn hook_IOHIDUserDeviceHandleReport(IOHIDUserDeviceRef device, cons
                     dy = (int8_t)report[2];
                     matched = true;
                 }
+
+                /* MouseSupport makes a right click the Lock button. A Magic Mouse reads a finger on its right half as one,
+                   so only pass on the main button. */
+                if (g_tracked[i].vendorID == 0x05ac && g_tracked[i].productID == 0x030d) buttons &= 0x01;
 
                 if (matched) {
                     send_to_mousesupport((float)dx, (float)dy, buttons);
