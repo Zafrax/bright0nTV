@@ -767,6 +767,46 @@ static bool screen_geometry_is_valid(uint32_t w, uint32_t h, uint32_t degrees, u
            (degrees == 0 || degrees == 90 || degrees == 270) && scale == float_bits(1.0f);
 }
 
+/* The mouse's hidspringboard.dylib inside backboardd reads the screen size once, when it loads, and keeps every click
+   inside it. That is before the output changes to 1024x768 and before the screen is turned, so part of the screen could
+   not be clicked. Unslid addresses of floats in its armv6 code: */
+#define HS_SCALE  0x4170
+#define HS_WIDTH  0x4174
+#define HS_HEIGHT 0x4178
+#define HS_MAX_X  0x4280
+#define HS_MAX_Y  0x4284
+
+static bool image_name_ends_with(uint32_t image, const char *ending) {
+    const char *name = _dyld_get_image_name(image);
+    size_t length = name ? strlen(name) : 0, endingLength = strlen(ending);
+    return length >= endingLength && strcmp(name + length - endingLength, ending) == 0;
+}
+
+static void set_touch_area(float width, float height) {
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        if (!image_name_ends_with(i, "/hidspringboard.dylib")) continue;
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        volatile float *w = (volatile float *)(slide + HS_WIDTH), *h = (volatile float *)(slide + HS_HEIGHT);
+        volatile float *maxX = (volatile float *)(slide + HS_MAX_X), *maxY = (volatile float *)(slide + HS_MAX_Y);
+        if (!image_contains(_dyld_get_image_header(i), HS_SCALE, HS_MAX_Y + 4) ||
+            *(volatile float *)(slide + HS_SCALE) != 1.0f ||
+            !(is_size_pair(*w, *h, 1280.0f, 720.0f) || is_size_pair(*w, *h, 1024.0f, 768.0f)) ||
+            *maxX != *w - 1.0f || *maxY != *h - 1.0f) {
+            ios4atv_log("Display: the mouse's touch area is not where expected; leaving it alone.");
+            return;
+        }
+        char line[128];
+        snprintf(line, sizeof(line), "Display: touch area had %dx%d, now %dx%d.", (int)*w, (int)*h, (int)width, (int)height);
+        ios4atv_log(line);
+        *w = width;
+        *h = height;
+        *maxX = width - 1.0f;
+        *maxY = height - 1.0f;
+        return;
+    }
+    ios4atv_log("Display: hidspringboard is not loaded, so there is no touch area to change.");
+}
+
 static bool set_backboardd_geometry(CGSize output, int degrees) {
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const char *name = _dyld_get_image_name(i);
@@ -788,10 +828,12 @@ static bool set_backboardd_geometry(CGSize output, int degrees) {
 
         bool swap = degrees == 90 || degrees == 270;
         uint32_t sample = *w;
-        *w = dimension_like(sample, swap ? output.height : output.width);
-        *h = dimension_like(sample, swap ? output.width : output.height);
+        float width = swap ? output.height : output.width, height = swap ? output.width : output.height;
+        *w = dimension_like(sample, width);
+        *h = dimension_like(sample, height);
         *deg = (uint32_t)degrees;
         *rad = float_bits((float)degrees * 3.14159265f / 180.0f);
+        set_touch_area(width, height);
         return true;
     }
     return false;
@@ -1703,7 +1745,8 @@ static void init_landscape_hooks(bool isSpringBoard) {
    hardware buttons, 0 being Home.) */
 static void (*fn_hid_abs_move)(uint16_t button, float x, float y) = NULL;
 static bool g_scrolling = false;
-static CGPoint g_scrollPoint;
+static CGPoint g_scrollPoint, g_scrollStart;
+#define TAP_WANDER 10.0f /* a finger that moved less than this counts as a tap */
 #define SCROLL_LOST_AFTER 2.0 /* seconds without news from the mouse, in case the message that ends a scroll got lost */
 #define SIDE_SWIPE_GAIN 2.0f  /* a swipe across the narrow mouse has to be enough for a whole page */
 static CFRunLoopTimerRef g_scrollTimer = NULL;
@@ -1752,7 +1795,7 @@ static bool pointer_location(CGPoint *out) {
 
 static void begin_scroll(CGPoint from) {
     end_scroll();
-    g_scrollPoint = from;
+    g_scrollPoint = g_scrollStart = from;
     fn_hid_abs_move(1, from.x, from.y);
     g_scrolling = true;
     g_scrollTimer = CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + 0.5, 0.5, 0, 0, scroll_timer, NULL);
@@ -1786,7 +1829,8 @@ static void finger_scroll(const ScrollMessage *message) {
     bool pastEdge = x < 0.0f || y < 0.0f || x > size.width - 1.0f || y > size.height - 1.0f;
     move_scroll(by);
     /* Holding the finger still at the edge would lose its speed, and a page would snap back. Let go while it moves. */
-    if (pastEdge) end_scroll();
+    float movedX = g_scrollPoint.x - g_scrollStart.x, movedY = g_scrollPoint.y - g_scrollStart.y;
+    if (pastEdge && movedX * movedX + movedY * movedY > TAP_WANDER * TAP_WANDER) end_scroll();
 }
 
 /* A click while the scroll finger is still down would only move that finger, and end up where the scroll began. */
@@ -2081,52 +2125,6 @@ static void init_switching_screen(void) {
     CFRelease(timer);
 }
 
-/* Temporary: clicks on the left list in Settings reach the page on the right. Log what is under each click, and once
-   where every view is (classes and frames only, no contents). */
-#define TOUCH_LOG_LIMIT 40
-#define VIEW_TREE_DEPTH 14
-static IMP orig_UIWindow_sendEvent = NULL;
-
-static CGRect frame_in_window(id view) {
-    CGRect bounds = ((CGRect (*)(id, SEL))objc_msgSend_stret)(view, sel_registerName("bounds"));
-    return ((CGRect (*)(id, SEL, CGRect, id))objc_msgSend_stret)(view, sel_registerName("convertRect:toView:"), bounds, NULL);
-}
-
-static void log_view(id view, int depth) {
-    CGRect f = frame_in_window(view);
-    char line[256];
-    snprintf(line, sizeof(line), "Touch: %*s%s %p {%d,%d %dx%d}%s%s", depth, "", class_getName(object_getClass(view)), (void *)view,
-             (int)f.origin.x, (int)f.origin.y, (int)f.size.width, (int)f.size.height,
-             ask_bool(view, "isHidden") ? " hidden" : "", ask_bool(view, "isUserInteractionEnabled") ? "" : " no-touch");
-    ios4atv_log(line);
-}
-
-static void log_view_tree(id view, int depth) {
-    log_view(view, depth);
-    if (depth >= VIEW_TREE_DEPTH) return;
-    id children = send(view, "subviews");
-    unsigned count = children ? ((unsigned (*)(id, SEL))objc_msgSend)(children, sel_registerName("count")) : 0;
-    for (unsigned i = 0; i < count; i++) {
-        log_view_tree(((id (*)(id, SEL, unsigned))objc_msgSend)(children, sel_registerName("objectAtIndex:"), i), depth + 1);
-    }
-}
-
-static void hook_UIWindow_sendEvent(id self, SEL _cmd, id event) {
-    static int logged = 0;
-    id touch = logged < TOUCH_LOG_LIMIT && responds(event, "allTouches") ? send(send(event, "allTouches"), "anyObject") : NULL;
-    if (touch && ((int (*)(id, SEL))objc_msgSend)(touch, sel_registerName("phase")) == 0 /* began */) {
-        CGPoint at = ((CGPoint (*)(id, SEL, id))objc_msgSend_stret)(touch, sel_registerName("locationInView:"), NULL);
-        CGRect window = ((CGRect (*)(id, SEL))objc_msgSend_stret)(self, sel_registerName("bounds"));
-        char line[160];
-        snprintf(line, sizeof(line), "Touch: at %d,%d in %s %dx%d", (int)at.x, (int)at.y, class_getName(object_getClass(self)),
-                 (int)window.size.width, (int)window.size.height);
-        ios4atv_log(line);
-        for (id view = send(touch, "view"); view; view = send(view, "superview")) log_view(view, 1);
-        if (logged++ == 0) log_view_tree(self, 0);
-    }
-    ((void (*)(id, SEL, id))orig_UIWindow_sendEvent)(self, _cmd, event);
-}
-
 __attribute__((constructor))
 static void ios4atv_init(void) {
     /* In both modes: this is the one thing backboardd also does for the Apple TV software */
@@ -2248,10 +2246,6 @@ static void ios4atv_init(void) {
 
     if (strcmp(prog, "Preferences") == 0) {
         init_settings_page();
-        Class clsWindow = objc_getClass("UIWindow");
-        if (clsWindow) {
-            MSHookMessageEx(clsWindow, sel_registerName("sendEvent:"), (IMP)hook_UIWindow_sendEvent, &orig_UIWindow_sendEvent);
-        }
     }
 
     Class clsUIDevice = objc_getClass("UIDevice");
