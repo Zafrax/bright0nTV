@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <pthread.h>
 
 /* CoreFoundation declarations */
 typedef const void *CFTypeRef;
@@ -398,8 +399,70 @@ static void log_display_class_methods(void) {
     }
 }
 
+/* A real iPad's screen is natively portrait (768x1024) and is held sideways for landscape. To get iOS's landscape
+   layouts, turn the logical screen the same way here and have SpringBoard and apps report landscape (section 6).
+   SpringBoard asks for it by writing DISPLAY_ACTIVE_PATH and posting DISPLAY_NOTIFICATION. */
+#define DISPLAY_REQUEST_PATH  "/var/mobile/Library/Preferences/com.ios4atv.display"
+#define DISPLAY_ACTIVE_PATH   "/var/mobile/Library/Preferences/com.ios4atv.display.active"
+#define DISPLAY_ROTATION_PATH "/var/mobile/Library/Preferences/com.ios4atv.display.rotation"
+#define DISPLAY_NOTIFICATION  "com.ios4atv.display.changed"
+
+extern uint32_t notify_register_file_descriptor(const char *name, int *fd, int flags, int *token);
+extern uint32_t notify_post(const char *name);
+
+/* "landscapeLeft", "landscapeRight" (default) or "off" */
+static void read_display_rotation(char *out, size_t outSize) {
+    char buf[32] = {0};
+    FILE *f = fopen(DISPLAY_ROTATION_PATH, "r");
+    if (f) {
+        if (!fgets(buf, sizeof(buf), f)) buf[0] = 0;
+        fclose(f);
+        buf[strcspn(buf, "\r\n")] = 0;
+    }
+    bool known = strcmp(buf, "landscapeLeft") == 0 || strcmp(buf, "off") == 0;
+    snprintf(out, outSize, "%s", known ? buf : "landscapeRight");
+}
+
+static void apply_display_rotation(void) {
+    char rotation[32] = "off", line[128];
+    if (access(DISPLAY_ACTIVE_PATH, F_OK) == 0) read_display_rotation(rotation, sizeof(rotation));
+    if (strcmp(rotation, "off") == 0) snprintf(rotation, sizeof(rotation), "portrait");
+
+    Class clsServer = objc_getClass("CAWindowServer");
+    id server = clsServer ? ((id (*)(id, SEL))objc_msgSend)((id)clsServer, sel_registerName("serverIfRunning")) : NULL;
+    id displays = server ? ((id (*)(id, SEL))objc_msgSend)(server, sel_registerName("displays")) : NULL;
+    if (!displays || ((unsigned (*)(id, SEL))objc_msgSend)(displays, sel_registerName("count")) == 0) {
+        ios4atv_log("Display: no window server display to rotate.");
+        return;
+    }
+    id display = ((id (*)(id, SEL, unsigned))objc_msgSend)(displays, sel_registerName("objectAtIndex:"), 0);
+    CFStringRef value = make_cfstr(rotation);
+    ((void (*)(id, SEL, id))objc_msgSend)(display, sel_registerName("setOrientation:"), (id)value);
+    CFRelease(value);
+    CGRect b = ((CGRect (*)(id, SEL))objc_msgSend_stret)(display, sel_registerName("bounds"));
+    snprintf(line, sizeof(line), "Display: rotation set to %s, screen is now %dx%d.",
+             rotation, (int)b.size.width, (int)b.size.height);
+    ios4atv_log(line);
+}
+
+static void *display_rotation_thread(void *arg) {
+    int fd = -1, token = 0, received;
+    (void)arg;
+    if (notify_register_file_descriptor(DISPLAY_NOTIFICATION, &fd, 0, &token) != 0) return NULL;
+    while (read(fd, &received, sizeof(received)) == (ssize_t)sizeof(received)) {
+        void *pool = objc_autoreleasePoolPush();
+        apply_display_rotation();
+        objc_autoreleasePoolPop(pool);
+    }
+    return NULL;
+}
+
 static void init_backboardd_hooks(void) {
     log_display_class_methods();
+    pthread_t rotationThread;
+    if (pthread_create(&rotationThread, NULL, display_rotation_thread, NULL) != 0) {
+        ios4atv_log("Display: could not start the rotation listener.");
+    }
     Class clsDisp = objc_getClass("CAWindowServerDisplay");
     if (clsDisp) {
         MSHookMessageEx(clsDisp, sel_registerName("setBlanked:"), (IMP)hook_CAWSD_setBlanked, &orig_CAWSD_setBlanked);
@@ -692,9 +755,6 @@ static void hook_NavBg_update(id self, SEL _cmd) {
  * before the mode changes, so if the TV shows nothing, restarting SpringBoard goes back to 1280x720.
  * ========================================================================= */
 
-#define DISPLAY_REQUEST_PATH "/var/mobile/Library/Preferences/com.ios4atv.display"
-#define DISPLAY_ACTIVE_PATH  "/var/mobile/Library/Preferences/com.ios4atv.display.active"
-
 typedef enum { DISPLAY_REQUEST_720P, DISPLAY_REQUEST_TRY, DISPLAY_REQUEST_KEEP } DisplayRequest;
 
 static DisplayRequest read_display_request(const char *path) {
@@ -787,6 +847,42 @@ static void log_display_modes(id display) {
     ios4atv_log(line);
 }
 
+/* Interface and device orientation share the value 4 here: landscape, as reported while the screen is turned */
+#define UI_ORIENTATION_LANDSCAPE 4
+static bool g_landscapeActive = false;
+
+static bool display_is_turned(id display) {
+    CGRect b = ((CGRect (*)(id, SEL))objc_msgSend_stret)(display, sel_registerName("bounds"));
+    return b.size.height > b.size.width;
+}
+
+/* Ask backboardd to turn the logical screen to match DISPLAY_ACTIVE_PATH, and wait up to 3 seconds for it. */
+static bool request_display_turned(id display, bool turned) {
+    notify_post(DISPLAY_NOTIFICATION);
+    for (int i = 0; i < 30; i++) {
+        if (display_is_turned(display) == turned) return true;
+        usleep(100000);
+    }
+    return false;
+}
+
+static bool write_active_marker(const char *text) {
+    FILE *f = fopen(DISPLAY_ACTIVE_PATH, "w");
+    if (!f) return false;
+    fputs(text, f);
+    fclose(f);
+    return true;
+}
+
+static bool active_marker_says_landscape(void) {
+    char buf[32] = {0};
+    FILE *f = fopen(DISPLAY_ACTIVE_PATH, "r");
+    if (!f) return false;
+    if (!fgets(buf, sizeof(buf), f)) buf[0] = 0;
+    fclose(f);
+    return strstr(buf, "landscape") != NULL;
+}
+
 /* SpringBoard only: choose the output mode, then leave a marker so every app launched later knows it. */
 static void apply_display_request(void) {
     bool wasOurs = unlink(DISPLAY_ACTIVE_PATH) == 0;
@@ -803,11 +899,16 @@ static void apply_display_request(void) {
 
     if (request != DISPLAY_REQUEST_720P) {
         if (switch_display_mode(display, 1024, 768)) {
-            FILE *f = fopen(DISPLAY_ACTIVE_PATH, "w");
-            if (f) {
-                fputs("1024x768\n", f);
-                fclose(f);
+            if (write_active_marker("1024x768\n")) {
+                char rotation[32];
                 g_hdmi1024Active = true;
+                read_display_rotation(rotation, sizeof(rotation));
+                if (strcmp(rotation, "off") == 0) return;
+                if (request_display_turned(display, true) && write_active_marker("1024x768 landscape\n")) {
+                    g_landscapeActive = true;
+                } else {
+                    ios4atv_log("Display: the screen did not turn; staying in the upright layout.");
+                }
                 return;
             }
             ios4atv_log("Display: could not record the 1024x768 mode for apps; undoing it.");
@@ -816,7 +917,46 @@ static void apply_display_request(void) {
     /* backboardd keeps the last mode when only SpringBoard restarts, so put 720p back after a trial.
        Never touch a mode that we did not set. */
     if ((wasOurs || request != DISPLAY_REQUEST_720P) && display_is_in_mode(display, 1024, 768)) {
+        request_display_turned(display, false);
         switch_display_mode(display, 1280, 720);
+    }
+}
+
+/* There is no accelerometer, so iOS never learns that the screen is sideways. Tell it, wherever it asks. */
+static int (*orig_BKHIDServicesGetNonFlatDeviceOrientation)(void) = NULL;
+static int hook_BKHIDServicesGetNonFlatDeviceOrientation(void) {
+    return UI_ORIENTATION_LANDSCAPE;
+}
+
+static IMP orig_SB_interfaceOrientation = NULL;
+static int hook_SB_interfaceOrientation(id self, SEL _cmd) {
+    return UI_ORIENTATION_LANDSCAPE;
+}
+
+/* SpringBoard forces upright for its first launch screen; force landscape instead */
+static IMP orig_SBLock_override = NULL;
+static void hook_SBLock_override(id self, SEL _cmd, id reason, int orientation) {
+    ((void (*)(id, SEL, id, int))orig_SBLock_override)(self, _cmd, reason, UI_ORIENTATION_LANDSCAPE);
+}
+
+static void init_landscape_hooks(bool isSpringBoard) {
+    void *nonFlat = dlsym((void *)(intptr_t)(-2), "BKHIDServicesGetNonFlatDeviceOrientation");
+    if (nonFlat) {
+        MSHookFunction(nonFlat, (void *)hook_BKHIDServicesGetNonFlatDeviceOrientation,
+                       (void **)&orig_BKHIDServicesGetNonFlatDeviceOrientation);
+    } else if (isSpringBoard) {
+        ios4atv_log("Display: BKHIDServicesGetNonFlatDeviceOrientation not found.");
+    }
+    if (!isSpringBoard) return;
+    Class clsSB = objc_getClass("SpringBoard");
+    if (clsSB) {
+        MSHookMessageEx(clsSB, sel_registerName("interfaceOrientationForCurrentDeviceOrientation"),
+                        (IMP)hook_SB_interfaceOrientation, &orig_SB_interfaceOrientation);
+    }
+    Class clsLock = objc_getClass("SBOrientationLockManager");
+    if (clsLock) {
+        MSHookMessageEx(clsLock, sel_registerName("enableLockOverrideForReason:forceOrientation:"),
+                        (IMP)hook_SBLock_override, &orig_SBLock_override);
     }
 }
 
@@ -898,6 +1038,10 @@ static void ios4atv_init(void) {
         objc_autoreleasePoolPop(pool);
     } else {
         g_hdmi1024Active = access(DISPLAY_ACTIVE_PATH, F_OK) == 0;
+        g_landscapeActive = active_marker_says_landscape();
+    }
+    if (g_landscapeActive) {
+        init_landscape_hooks(strcmp(prog, "SpringBoard") == 0);
     }
 
     /* Hook MobileGestalt: on iOS 6 armv7, _MGCopyAnswer starts with a 4-byte 'b.w +0' (00 f0 00 b8)
