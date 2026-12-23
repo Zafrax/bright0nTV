@@ -266,6 +266,7 @@ cp -a "$BUILD/iOS4aTV.dylib" "$TWEAKS/core/iOS4aTV.plist" \
       "$BUILD/BTMouseEnabler.dylib" "$TWEAKS/btmouse/BTMouseEnabler.plist" \
       "$BUILD/librocketbootstrap.dylib" "$BUILD/ios4atv-switch" "$STAGE/bins/"
 cp -a "$TWEAKS/settings/iOS4aTV.plist" "$STAGE/bins/iOS4aTV_settings.plist"
+cp -a "$TWEAKS/settings/iOS4aTV.png" "$STAGE/bins/iOS4aTV_settings.png"
 
 cp -a "$BUILD/iOS6.appliance" \
       "$BUILD/com.apple.frontrow.appliance.ios6@720.png" \

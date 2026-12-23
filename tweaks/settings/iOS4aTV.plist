@@ -9,6 +9,8 @@
 		<string>PSLinkCell</string>
 		<key>label</key>
 		<string>bright0nTV</string>
+		<key>icon</key>
+		<string>iOS4aTV.png</string>
 	</dict>
 	<key>title</key>
 	<string>bright0nTV</string>
