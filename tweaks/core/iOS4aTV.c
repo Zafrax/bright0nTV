@@ -194,7 +194,7 @@ static CFTypeRef hook_lockdown_copy_value(void *conn, CFStringRef domain, CFStri
     return orig_lockdown_copy_value ? orig_lockdown_copy_value(conn, domain, key) : NULL;
 }
 
-static CFTypeRef (*orig_MGCopyAnswer_internal)(CFStringRef, const void *) = NULL;
+static CFTypeRef (*orig_MGCopyAnswer_internal)(CFStringRef, uint32_t *) = NULL;
 
 static int gestalt_override_bool(const char *k) {
     /* Force TRUE for iPad OS & sideloading capabilities */
@@ -255,9 +255,8 @@ static int32_t panel_dimension_for_hdmi1024(int32_t dim, bool landscape) {
     return dim;
 }
 
-/* Only pass the second argument on, and never write through it. Callers that give one argument leave whatever was in
-   that register, so a write could land anywhere in the app. */
-static CFTypeRef hook_MGCopyAnswer_internal(CFStringRef prop, const void *second) {
+static CFTypeRef hook_MGCopyAnswer_internal(CFStringRef prop, uint32_t *outErr) {
+    if (outErr) *outErr = 0;
     if (prop) {
         char key[128];
         if (CFStringGetCString(prop, key, sizeof(key), kCFStringEncodingUTF8)) {
@@ -299,7 +298,7 @@ static CFTypeRef hook_MGCopyAnswer_internal(CFStringRef prop, const void *second
             }
             if (g_hdmi1024Active && orig_MGCopyAnswer_internal &&
                 (strcmp(key, "main-screen-width") == 0 || strcmp(key, "main-screen-height") == 0)) {
-                CFTypeRef real = orig_MGCopyAnswer_internal(prop, second);
+                CFTypeRef real = orig_MGCopyAnswer_internal(prop, outErr);
                 int32_t dim = 0;
                 if (!real || CFGetTypeID(real) != CFNumberGetTypeID() ||
                     !CFNumberGetValue((CFNumberRef)real, kCFNumberSInt32Type, &dim)) {
@@ -314,7 +313,7 @@ static CFTypeRef hook_MGCopyAnswer_internal(CFStringRef prop, const void *second
             if (b == 0) return CFRetain(kCFBooleanFalse);
         }
     }
-    return orig_MGCopyAnswer_internal ? orig_MGCopyAnswer_internal(prop, second) : NULL;
+    return orig_MGCopyAnswer_internal ? orig_MGCopyAnswer_internal(prop, outErr) : NULL;
 }
 
 /* =========================================================================

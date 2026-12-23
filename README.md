@@ -117,6 +117,7 @@ Create `/var/mobile/Library/Preferences/com.ios4atv.prefs.plist` with `GlobalFou
 
 ## Known Limits
 
+- Game Center crashes when it opens.
 - Setup and other portrait-only apps haven't been checked on the turned iPad screen.
 - With the iPad screen on and rotation set to `off`, the bottom 48 points can't be clicked.
 - The mouse pointer hides after 5 seconds without use. This only works with the MouseSupport version this was written for.
