@@ -974,6 +974,49 @@ static bool bundle_info(id bundle, const char *key, char *out, CFIndex size) {
            CFStringGetCString((CFStringRef)value, out, size, kCFStringEncodingUTF8);
 }
 
+/* Picture Frame looks for faces in each photo before showing it, unless Settings says not to, and never shows anything
+   here: the face detector doesn't work on the Apple TV. Say no unless someone turned it on in Settings. */
+typedef unsigned char (*GetAppBooleanValue)(CFStringRef key, CFStringRef app, unsigned char *exists);
+static GetAppBooleanValue orig_GetAppBooleanValue = NULL;
+static unsigned char hook_GetAppBooleanValue(CFStringRef key, CFStringRef app, unsigned char *exists) {
+    unsigned char found = 0;
+    unsigned char value = orig_GetAppBooleanValue(key, app, &found);
+    char name[32];
+    if (!found && key && CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8) &&
+        strcmp(name, "ZoomInOnFaces") == 0) {
+        found = 1;
+        value = 0;
+    }
+    if (exists) *exists = found;
+    return value;
+}
+
+static IMP orig_PictureFrame_didLoadImage = NULL;
+static void hook_PictureFrame_didLoadImage(id self, SEL _cmd, id queue, id image, id asset, id source) {
+    static int logged = 0;
+    if (logged < 5) {
+        logged++;
+        char line[128];
+        snprintf(line, sizeof(line), "Idle: photo from %s %s.", source ? class_getName(object_getClass(source)) : "?",
+                 image ? "loaded" : "came back empty");
+        ios4atv_log(line);
+    }
+    ((void (*)(id, SEL, id, id, id, id))orig_PictureFrame_didLoadImage)(self, _cmd, queue, image, asset, source);
+}
+
+static void init_picture_frame_hooks(void) {
+    static bool done = false;
+    Class cls = objc_getClass("PLPictureFramePlugin");
+    if (done || !cls) return;
+    done = true;
+    SEL didLoad = sel_registerName("imageLoadingQueue:didLoadImage:forAsset:fromSource:");
+    if (class_getInstanceMethod(cls, didLoad)) {
+        MSHookMessageEx(cls, didLoad, (IMP)hook_PictureFrame_didLoadImage, &orig_PictureFrame_didLoadImage);
+    }
+    void *getValue = dlsym((void *)(intptr_t)(-2), "CFPreferencesGetAppBooleanValue");
+    if (getValue) MSHookFunction(getValue, (void *)hook_GetAppBooleanValue, (void **)&orig_GetAppBooleanValue);
+}
+
 static Class load_lock_plugin(const char *name) {
     char path[256], executable[96], className[96];
     snprintf(path, sizeof(path), SPRINGBOARD_PLUGINS "/%s", name);
@@ -984,6 +1027,7 @@ static Class load_lock_plugin(const char *name) {
         !bundle_info(bundle, "NSPrincipalClass", className, sizeof(className))) return NULL;
     snprintf(path, sizeof(path), SPRINGBOARD_PLUGINS "/%s/%s", name, executable);
     if (!dlopen(path, 1 /* RTLD_LAZY */)) return NULL;
+    if (strcmp(name, PICTURE_FRAME LOCK_PLUGIN_SUFFIX) == 0) init_picture_frame_hooks();
     Class cls = objc_getClass(className);
     /* The same check as SpringBoard's own, and the class method the Lock Screen calls next */
     void *(*getProtocol)(const char *) = (void *(*)(const char *))dlsym((void *)(intptr_t)(-2), "objc_getProtocol");
