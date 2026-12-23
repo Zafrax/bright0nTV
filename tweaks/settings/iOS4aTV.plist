@@ -46,6 +46,31 @@
 				<string>tap</string>
 			</array>
 		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Goes through the Welcome to iPad steps again. Your apps and data stay.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>Re-run iOS 6 Setup</string>
+			<key>action</key>
+			<string>bright0nRerunSetup:</string>
+			<key>confirmation</key>
+			<dict>
+				<key>title</key>
+				<string>Re-run Setup</string>
+				<key>prompt</key>
+				<string>The Home Screen will restart and open Setup.</string>
+				<key>okTitle</key>
+				<string>Re-run Setup</string>
+				<key>cancelTitle</key>
+				<string>Cancel</string>
+			</dict>
+		</dict>
 	</array>
 </dict>
 </plist>

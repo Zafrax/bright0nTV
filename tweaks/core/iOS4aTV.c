@@ -81,6 +81,7 @@ extern Method class_getInstanceMethod(Class cls, SEL name);
 extern SEL method_getName(Method m);
 extern const char *method_getTypeEncoding(Method m);
 extern const char *sel_getName(SEL sel);
+extern bool class_addMethod(Class cls, SEL name, IMP imp, const char *types);
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 extern void objc_msgSend_stret(void *retAddr, id self, SEL op, ...);
@@ -391,6 +392,20 @@ static CFIndex (*orig_IOHIDEventGetIntegerValueWithOptions)(IOHIDEventRef, uint3
 #define HID_FIELD_USAGE 0x30001 /* kIOHIDEventFieldKeyboardUsage */
 #define HID_FIELD_DOWN  0x30002 /* kIOHIDEventFieldKeyboardDown */
 
+/* Messages to this tweak in SpringBoard */
+#define SCROLL_PORT_NAME "com.ios4atv.scroll"
+enum {
+    MESSAGE_FINGER_SCROLL = 0, /* from BTMouseEnabler: a finger sliding on a Magic Mouse */
+    MESSAGE_REMOTE_ARROWS = 1, /* the pointer movement a held arrow asked for */
+    MESSAGE_REMOTE_SELECT = 2  /* the center button went down */
+};
+enum { SCROLL_BEGIN = 0, SCROLL_MOVE = 1, SCROLL_END = 2 };
+typedef struct {
+    int32_t phase;
+    float dx; /* right and down are positive, as seen on the TV */
+    float dy;
+} ScrollMessage;
+
 /* The Apple Remote. AppleTVIR.plugin reports its buttons as keyboard events with usages no Bluetooth keyboard uses for
    its arrows, so the arrows can move the MouseSupport pointer, the center button can click, and Menu can be Home. */
 enum { REMOTE_UP = 1, REMOTE_DOWN = 2, REMOTE_LEFT = 4, REMOTE_RIGHT = 8, REMOTE_SELECT = 16 };
@@ -477,14 +492,38 @@ static bool send_to_mousesupport(float dx, float dy, uint32_t buttons) {
     return err == 0;
 }
 
+/* A remote can't hold the center button and an arrow together, so it can't drag. SpringBoard therefore scrolls when the
+   pointer is pushed against an edge, and unlocks when the center button is pressed on the Lock Screen. */
+static bool send_to_springboard(int32_t what, int32_t phase, float dx, float dy) {
+    static CFMessagePortRef port = NULL;
+    if (!port) {
+        CFStringRef name = CFStringCreateWithCString(kCFAllocatorDefault, SCROLL_PORT_NAME, kCFStringEncodingUTF8);
+        port = CFMessagePortCreateRemote(kCFAllocatorDefault, name);
+        CFRelease(name);
+        if (!port) return true;
+    }
+    ScrollMessage message = { phase, dx, dy };
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const uint8_t *)&message, sizeof(message));
+    int32_t err = CFMessagePortSendRequest(port, what, data, 0.05, 0.0, NULL, NULL);
+    CFRelease(data);
+    if (err == -3 || err == -4) {
+        CFMessagePortInvalidate(port);
+        CFRelease(port);
+        port = NULL;
+        return true;
+    }
+    return err == 0;
+}
+
 /* Moves the pointer from its own thread, so a busy SpringBoard never holds up backboardd's input */
 static void *remote_pointer_thread(void *arg) {
     (void)arg;
     int ticks = 0;
     uint32_t sentButtons = 0;
+    bool arrowsActive = false; /* SpringBoard still has to hear that the arrows were released */
     for (;;) {
         pthread_mutex_lock(&g_remoteLock);
-        while (!g_remoteHeld && !g_remotePressed && !sentButtons) {
+        while (!g_remoteHeld && !g_remotePressed && !sentButtons && !arrowsActive) {
             ticks = 0;
             pthread_cond_wait(&g_remoteChanged, &g_remoteLock);
         }
@@ -499,8 +538,15 @@ static void *remote_pointer_thread(void *arg) {
         float dy = (state & REMOTE_DOWN ? speed : 0.0f) - (state & REMOTE_UP ? speed : 0.0f);
         uint32_t buttons = state & REMOTE_SELECT ? 1 : 0;
         if ((state & REMOTE_ARROWS) || buttons != sentButtons) {
+            if (buttons && !sentButtons) send_to_springboard(MESSAGE_REMOTE_SELECT, 0, 0.0f, 0.0f);
             /* A button change that didn't get through is sent again on the next tick */
             if (send_to_mousesupport(dx, dy, buttons)) sentButtons = buttons;
+        }
+        if (state & REMOTE_ARROWS) {
+            send_to_springboard(MESSAGE_REMOTE_ARROWS, SCROLL_MOVE, dx, dy);
+            arrowsActive = true;
+        } else if (arrowsActive) {
+            arrowsActive = !send_to_springboard(MESSAGE_REMOTE_ARROWS, SCROLL_END, 0.0f, 0.0f);
         }
         usleep(REMOTE_TICK_US);
     }
@@ -889,6 +935,11 @@ static bool is_mousesupport_address(const void *address) {
     return dladdr(address, &info) && info.dli_fname && strstr(info.dli_fname, "/MouseSupport.dylib");
 }
 
+/* Settings > Sounds > Lock Sounds */
+static char play_lock_sound(void) {
+    return ((char (*)(id, SEL))objc_msgSend)((id)objc_getClass("SBSoundPreferences"), sel_registerName("playLockSound"));
+}
+
 static IMP orig_SBAway_attemptUnlock = NULL;
 static int hook_SBAway_attemptUnlock(id self, SEL _cmd) {
     /* Always silent, so a tap leaves the unlocking to the unlockWithSound: that follows */
@@ -900,7 +951,7 @@ static IMP orig_SBAway_unlockWithSound = NULL;
 static int hook_SBAway_unlockWithSound(id self, SEL _cmd, char sound) {
     if (is_mousesupport_address(__builtin_return_address(0))) {
         if (!tap_unlocks()) return 0;
-        sound = ((char (*)(id, SEL))objc_msgSend)((id)objc_getClass("SBSoundPreferences"), sel_registerName("playLockSound"));
+        sound = play_lock_sound();
     }
     return ((int (*)(id, SEL, char))orig_SBAway_unlockWithSound)(self, _cmd, sound);
 }
@@ -1061,6 +1112,22 @@ static bool hook_dlopen_preflight(const char *path) {
         return orig_dlopen_preflight(canon);
     }
     return false;
+}
+
+/* The "Re-run Setup" button on the bright0nTV page in Settings, which asks for confirmation first */
+static void settings_rerun_setup(id self, SEL _cmd, id specifier) {
+    (void)self;
+    (void)_cmd;
+    (void)specifier;
+    if (fork() == 0) {
+        execl("/bin/sh", "sh", "-c", "/usr/local/bin/ios4atv-switch reset-setup && sleep 1 && killall SpringBoard", (char *)NULL);
+        _exit(1);
+    }
+}
+
+static void init_settings_page(void) {
+    Class cls = objc_getClass("PSListController");
+    if (cls) class_addMethod(cls, sel_registerName("bright0nRerunSetup:"), (IMP)settings_rerun_setup, "v@:@");
 }
 
 /* With no photos on the device, Settings > Brightness & Wallpaper puts the built-in wallpaper album right on the page,
@@ -1400,14 +1467,6 @@ static void init_landscape_hooks(bool isSpringBoard) {
 /* What UIKit ended up with, which is what decides whether the mode alone is enough */
 /* Scrolling with a Magic Mouse: BTMouseEnabler sends how far the finger slid, and this drags a finger on the screen from
    the MouseSupport pointer, through the same libhidsupport calls MouseSupport clicks with. The pointer stays put. */
-#define SCROLL_PORT_NAME "com.ios4atv.scroll"
-enum { SCROLL_BEGIN = 0, SCROLL_MOVE = 1, SCROLL_END = 2 };
-typedef struct {
-    int32_t phase;
-    float dx; /* right and down are positive, as seen on the TV */
-    float dy;
-} ScrollMessage;
-
 static void (*fn_hid_button_down)(uint16_t button) = NULL;
 static void (*fn_hid_button_up)(uint16_t button) = NULL;
 static void (*fn_hid_abs_move)(uint16_t button, float x, float y) = NULL;
@@ -1432,35 +1491,101 @@ static CGPoint tv_to_screen(float dx, float dy) {
     return (CGPoint){ dx, dy };
 }
 
+static CGSize screen_size(void) {
+    id screen = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIScreen"), sel_registerName("mainScreen"));
+    return ((CGRect (*)(id, SEL))objc_msgSend_stret)(screen, sel_registerName("bounds")).size;
+}
+
+static bool pointer_location(CGPoint *out) {
+    id app = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIApplication"), sel_registerName("sharedApplication"));
+    if (!object_responds(app, "mouseLocation")) return false;
+    *out = ((CGPoint (*)(id, SEL))objc_msgSend_stret)(app, sel_registerName("mouseLocation"));
+    return true;
+}
+
+static void begin_scroll(CGPoint from) {
+    end_scroll();
+    g_scrollPoint = from;
+    fn_hid_abs_move(0, from.x, from.y);
+    fn_hid_button_down(0);
+    fn_hid_abs_move(1, from.x, from.y);
+    g_scrolling = true;
+}
+
+static void move_scroll(CGPoint by) {
+    CGSize size = screen_size();
+    g_scrollPoint.x = clamp_to(g_scrollPoint.x + by.x, size.width);
+    g_scrollPoint.y = clamp_to(g_scrollPoint.y + by.y, size.height);
+    fn_hid_abs_move(1, g_scrollPoint.x, g_scrollPoint.y);
+}
+
+static void finger_scroll(const ScrollMessage *message) {
+    CGPoint pointer;
+    if (message->phase == SCROLL_BEGIN) {
+        if (!pointer_location(&pointer)) return;
+        begin_scroll(pointer);
+    } else if (!g_scrolling) {
+        return;
+    }
+    move_scroll(tv_to_screen(message->dx, message->dy));
+}
+
+/* How far along one axis a drag should go when the pointer is pushed by d at position p: only at that edge, and the
+   other way, because the content follows the finger */
+static float edge_drag(float p, float d, float size) {
+    bool atEdge = (d < 0.0f && p <= 2.0f) || (d > 0.0f && p >= size - 3.0f);
+    return atEdge ? -d : 0.0f;
+}
+
+#define EDGE_SCROLL_START 14.0f  /* more than the 10 points iOS allows a tap to wander, so it never counts as one */
+#define EDGE_SCROLL_MARGIN 60.0f /* lift the finger and start again from the middle before it runs off the screen */
+
+static void edge_scroll(const ScrollMessage *message) {
+    CGPoint pointer;
+    if (!pointer_location(&pointer)) return;
+    CGSize size = screen_size();
+    CGPoint push = tv_to_screen(message->dx, message->dy);
+    CGPoint drag = { edge_drag(pointer.x, push.x, size.width), edge_drag(pointer.y, push.y, size.height) };
+    if (drag.x == 0.0f && drag.y == 0.0f) {
+        end_scroll();
+        return;
+    }
+    if (g_scrolling && ((drag.x < 0.0f && g_scrollPoint.x < EDGE_SCROLL_MARGIN) ||
+                        (drag.x > 0.0f && g_scrollPoint.x > size.width - EDGE_SCROLL_MARGIN) ||
+                        (drag.y < 0.0f && g_scrollPoint.y < EDGE_SCROLL_MARGIN) ||
+                        (drag.y > 0.0f && g_scrollPoint.y > size.height - EDGE_SCROLL_MARGIN))) {
+        end_scroll();
+    }
+    if (!g_scrolling) {
+        CGPoint from = { drag.x != 0.0f ? size.width / 2 : pointer.x, drag.y != 0.0f ? size.height / 2 : pointer.y };
+        begin_scroll(from);
+        if (drag.x != 0.0f) drag.x = drag.x < 0.0f ? -EDGE_SCROLL_START : EDGE_SCROLL_START;
+        if (drag.y != 0.0f) drag.y = drag.y < 0.0f ? -EDGE_SCROLL_START : EDGE_SCROLL_START;
+    }
+    move_scroll(drag);
+}
+
+static void remote_unlock(void) {
+    id away = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("SBAwayController"), sel_registerName("sharedAwayController"));
+    if (!away || !((char (*)(id, SEL))objc_msgSend)(away, sel_registerName("isLocked"))) return;
+    ((void (*)(id, SEL, char))objc_msgSend)(away, sel_registerName("unlockWithSound:"), play_lock_sound());
+}
+
 static CFDataRef scroll_message(CFMessagePortRef port, int32_t msgid, CFDataRef data, void *info) {
     (void)port;
-    (void)msgid;
     (void)info;
     if (!data || CFDataGetLength(data) != (CFIndex)sizeof(ScrollMessage)) return NULL;
     ScrollMessage message;
     memcpy(&message, CFDataGetBytePtr(data), sizeof(message));
-    if (message.phase == SCROLL_END) {
+    if (msgid == MESSAGE_REMOTE_SELECT) {
+        remote_unlock();
+    } else if (message.phase == SCROLL_END) {
         end_scroll();
-        return NULL;
+    } else if (msgid == MESSAGE_FINGER_SCROLL) {
+        finger_scroll(&message);
+    } else if (msgid == MESSAGE_REMOTE_ARROWS) {
+        edge_scroll(&message);
     }
-    if (message.phase == SCROLL_BEGIN) {
-        end_scroll();
-        id app = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIApplication"), sel_registerName("sharedApplication"));
-        if (!object_responds(app, "mouseLocation")) return NULL;
-        g_scrollPoint = ((CGPoint (*)(id, SEL))objc_msgSend_stret)(app, sel_registerName("mouseLocation"));
-        fn_hid_abs_move(0, g_scrollPoint.x, g_scrollPoint.y);
-        fn_hid_button_down(0);
-        fn_hid_abs_move(1, g_scrollPoint.x, g_scrollPoint.y);
-        g_scrolling = true;
-    } else if (!g_scrolling) {
-        return NULL;
-    }
-    id screen = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIScreen"), sel_registerName("mainScreen"));
-    CGRect b = ((CGRect (*)(id, SEL))objc_msgSend_stret)(screen, sel_registerName("bounds"));
-    CGPoint d = tv_to_screen(message.dx, message.dy);
-    g_scrollPoint.x = clamp_to(g_scrollPoint.x + d.x, b.size.width);
-    g_scrollPoint.y = clamp_to(g_scrollPoint.y + d.y, b.size.height);
-    fn_hid_abs_move(1, g_scrollPoint.x, g_scrollPoint.y);
     return NULL;
 }
 
@@ -1611,6 +1736,10 @@ static void ios4atv_init(void) {
             MSHookMessageEx(clsNavBg, sel_registerName("updateBackgroundImage"),
                             (IMP)hook_NavBg_update, &orig_NavBg_update);
         }
+    }
+
+    if (strcmp(prog, "Preferences") == 0) {
+        init_settings_page();
     }
 
     Class clsUIDevice = objc_getClass("UIDevice");
