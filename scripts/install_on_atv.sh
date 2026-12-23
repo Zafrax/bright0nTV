@@ -135,6 +135,16 @@ for twk in iOS4aTV BTMouseEnabler; do
     fi
 done
 
+# Logo that Apple's backboardd shows when the Home Screen restarts. It turns the picture with the landscape screen,
+# so this copy is turned the other way. iOS4aTV.dylib shows the upright one while switching.
+if [ -f "$IOS6/switching-logo-landscape.png" ]; then
+    mkdir -p /usr/share/progressui/images-1x
+    cp -f "$IOS6/switching-logo-landscape.png" /usr/share/progressui/images-1x/applelogo.png
+    chown -R root:wheel /usr/share/progressui/images-1x
+    chmod 755 /usr/share/progressui/images-1x
+    chmod 644 /usr/share/progressui/images-1x/applelogo.png "$IOS6/switching-logo.png"
+fi
+
 # The bright0nTV page in Settings (needs the preferenceloader package)
 if [ -f "$IOS6/bins/iOS4aTV_settings.plist" ]; then
     mkdir -p /Library/PreferenceLoader/Preferences
