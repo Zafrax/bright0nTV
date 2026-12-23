@@ -385,6 +385,7 @@ static launch_data_t hook_launch_msg(const launch_data_t d) {
 typedef void *IOHIDEventRef;
 static uint32_t (*fn_IOHIDEventGetType)(IOHIDEventRef) = NULL;
 static uint64_t (*fn_IOHIDEventGetTimeStamp)(IOHIDEventRef) = NULL;
+static uint64_t (*fn_IOHIDEventGetSenderID)(IOHIDEventRef) = NULL;
 static CFIndex (*orig_IOHIDEventGetIntegerValue)(IOHIDEventRef, uint32_t) = NULL;
 static CFIndex (*orig_IOHIDEventGetIntegerValueWithOptions)(IOHIDEventRef, uint32_t, uint32_t) = NULL;
 
@@ -553,21 +554,28 @@ static void *remote_pointer_thread(void *arg) {
     return NULL;
 }
 
-/* Whether this is Menu going down again while it is already held, which would count as a second Home press.
+/* Whether this is a remote button going down again while it is already held, which would count as a second press.
    backboardd reads each event several times, so tell events apart by their time. */
-static bool is_menu_repeat(IOHIDEventRef event, bool down) {
-    static bool held = false;
-    static uint64_t firstTime = 0;
+typedef struct { bool held; uint64_t firstTime; } HeldButton;
+static bool is_repeat(HeldButton *button, IOHIDEventRef event, bool down) {
     uint64_t time = fn_IOHIDEventGetTimeStamp ? fn_IOHIDEventGetTimeStamp(event) : 0;
     if (!down) {
-        held = false;
+        button->held = false;
         return false;
     }
-    if (!held) {
-        held = true;
-        firstTime = time;
+    if (!button->held) {
+        button->held = true;
+        button->firstTime = time;
     }
-    return time != firstTime;
+    return time != button->firstTime;
+}
+
+/* Play/Pause has the same code on the remote and on a keyboard. The other remote buttons don't, so remember who sent
+   those, and treat Play/Pause from the same sender as the remote's. */
+static bool g_remoteSeen = false;
+static uint64_t g_remoteSender = 0;
+static uint64_t event_sender(IOHIDEventRef event) {
+    return fn_IOHIDEventGetSenderID ? fn_IOHIDEventGetSenderID(event) : 0;
 }
 
 /* What backboardd should see for a keyboard event field whose real value is val. read() gets the event's real fields. */
@@ -583,18 +591,25 @@ static CFIndex remap_keyboard_field(CFIndex (*read)(IOHIDEventRef, uint32_t, uin
     bool escape = page == 0x07 && usage == 0x29;
     bool remoteMenu = page == 0x01 && usage == 0x86;
     int button = remote_button(page, usage);
-    if ((!eject && !escape && !remoteMenu && !button) || access("/var/mobile/Library/Preferences/com.ios4atv.active", F_OK) != 0) {
+    if (remoteMenu || button) {
+        g_remoteSeen = true;
+        g_remoteSender = event_sender(event);
+    }
+    bool remotePlay = page == 0x0C && usage == 0xCD && g_remoteSeen && event_sender(event) == g_remoteSender;
+    if ((!eject && !escape && !remoteMenu && !remotePlay && !button) || access("/var/mobile/Library/Preferences/com.ios4atv.active", F_OK) != 0) {
         return val;
     }
     if (button) {
         if (field == HID_FIELD_USAGE) note_remote_button(button, read(event, HID_FIELD_DOWN, options) != 0);
         return field == HID_FIELD_PAGE ? 0x0C : 0; /* used up here: backboardd has its own actions for some of these */
     }
-    if (remoteMenu && is_menu_repeat(event, read(event, HID_FIELD_DOWN, options) != 0)) {
+    static HeldButton menu, play;
+    if ((remoteMenu || remotePlay) &&
+        is_repeat(remoteMenu ? &menu : &play, event, read(event, HID_FIELD_DOWN, options) != 0)) {
         return field == HID_FIELD_PAGE ? 0x0C : 0;
     }
     if (field == HID_FIELD_PAGE) return 0x0C; /* Consumer */
-    return eject ? 0x30 /* kHIDUsage_Csmr_Power (Lock button) */ : 0x40 /* kHIDUsage_Csmr_Menu (Home button) */;
+    return eject || remotePlay ? 0x30 /* kHIDUsage_Csmr_Power (Lock button) */ : 0x40 /* kHIDUsage_Csmr_Menu (Home button) */;
 }
 
 static CFIndex read_event_field(IOHIDEventRef event, uint32_t field, uint32_t options) {
@@ -830,6 +845,7 @@ static void init_backboardd_hooks(void) {
 
     fn_IOHIDEventGetType = (uint32_t (*)(IOHIDEventRef))dlsym((void *)(intptr_t)(-2), "IOHIDEventGetType");
     fn_IOHIDEventGetTimeStamp = (uint64_t (*)(IOHIDEventRef))dlsym((void *)(intptr_t)(-2), "IOHIDEventGetTimeStamp");
+    fn_IOHIDEventGetSenderID = (uint64_t (*)(IOHIDEventRef))dlsym((void *)(intptr_t)(-2), "IOHIDEventGetSenderID");
     void *getIntSym = dlsym((void *)(intptr_t)(-2), "IOHIDEventGetIntegerValue");
     void *getIntOptSym = dlsym((void *)(intptr_t)(-2), "IOHIDEventGetIntegerValueWithOptions");
     if (fn_IOHIDEventGetType && getIntSym) {
@@ -838,7 +854,7 @@ static void init_backboardd_hooks(void) {
     if (fn_IOHIDEventGetType && getIntOptSym) {
         MSHookFunction(getIntOptSym, (void *)hook_IOHIDEventGetIntegerValueWithOptions, (void **)&orig_IOHIDEventGetIntegerValueWithOptions);
     }
-    ios4atv_log("Hooked IOHIDEventGetIntegerValue in backboardd (Esc and remote Menu -> Home, Eject -> Lock).");
+    ios4atv_log("Hooked IOHIDEventGetIntegerValue in backboardd (Esc and remote Menu -> Home, Eject and remote Play -> Lock).");
     pthread_t remoteThread;
     if (pthread_create(&remoteThread, NULL, remote_pointer_thread, NULL) != 0) {
         ios4atv_log("Remote: could not start the pointer thread.");
