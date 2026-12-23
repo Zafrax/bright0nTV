@@ -20,7 +20,7 @@ Run stock **iOS 6.1.3 (iPad UI)** alongside **Apple TV Software 5.3** on a jailb
   - Uses a private iPad2,1 6.1.3 (`10B329`) `dyld_shared_cache_armv7` injected per-app via `backboardd` without polluting system daemons or `sshd`.
   - Working **Settings** pages, silver iPad title bars, wallpapers, system sounds, and Lock Screen plugins.
   - **Picture Frame when idle:** When iOS 6 goes idle, it shows the Lock Screen and then a slideshow of your photos instead of a black screen. Locking it yourself stays on the Lock Screen.
-  - Native **Cydia 1.1.30** & **Melder** support on the iOS 6 Home Screen.
+  - The **Melder** package manager on the iOS 6 Home Screen, with **Cydia 1.1.30** as an option.
 - **Mouse, Keyboard, & Remote**
   - **Bluetooth mouse:** Pair one from Apple TV's Bluetooth settings (PIN `0000` is entered for you). It works through `MouseSupport` and `libhidsupport`.
   - **Magic Mouse 1 scrolling:** Slide a finger on the mouse to scroll or to swipe between pages.
@@ -37,7 +37,8 @@ Run stock **iOS 6.1.3 (iPad UI)** alongside **Apple TV Software 5.3** on a jailb
    - **Cydia Substrate** (`mobilesubstrate`)
    - **Link Identity Editor** (`ldid`)
    - **MouseSupport** (`jp.ashikase.mousesupport`, which pulls in `libhidsupport`)
-   - *(The installer automatically checks for and installs missing Cydia packages via `apt-get`.)*
+   - **PreferenceLoader** (`preferenceloader`), for the bright0nTV page in Settings
+   - *(The installer checks for the last four and installs what's missing with `apt-get`.)*
 2. **Mac** with **Xcode Command Line Tools** (`clang`, `hdiutil`, `unzip`, `tar`, `ssh`, `scp`).
 3. **Donor IPSW:** `iPad2,1_6.1.3_10B329_Restore.ipsw` (iPad 2 Wi-Fi, iOS 6.1.3, build `10B329`) placed in the root of this repository (or passed via `--ipsw`).
 4. **Free Space on Apple TV `/private/var`:** At least ~1.2 GB free on the data partition (`/private/var`).
@@ -54,7 +55,7 @@ Run stock **iOS 6.1.3 (iPad UI)** alongside **Apple TV Software 5.3** on a jailb
 ./install.sh Apple-TV.local
 ```
 
-Or specify the Apple TV's IP address directly (and optionally `--with-cydia` to also install native iOS 6 Cydia 1.1.30 on the iOS 6 Home Screen):
+Or specify the Apple TV's IP address directly (and optionally `--with-cydia` to add Cydia next to Melder):
 
 ```bash
 ./install.sh <apple-tv-ip> --with-cydia
@@ -67,7 +68,8 @@ Or specify the Apple TV's IP address directly (and optionally `--with-cydia` to 
 | `--ipsw <path>` | Custom path to `iPad2,1_6.1.3_10B329_Restore.ipsw` |
 | `--key <path>` | SSH private key for `root@<host>` (otherwise prompts for password once using SSH ControlMaster) |
 | `--skip-build` | Skip recompiling tweaks/binaries and use existing files in `build/` |
-| `--with-cydia` | Install/upgrade native iOS 6 **Cydia 1.1.30** onto the iOS 6 Home Screen while preserving the cold-boot guard |
+| `--with-cydia` | Also put **Cydia 1.1.30** on the iOS 6 Home Screen |
+| `--no-melder` | Don't put **Melder** on the iOS 6 Home Screen |
 
 When installation completes, your Apple TV main menu will reload with the **bright0nTV** icon ready to launch.
 

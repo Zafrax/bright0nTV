@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# iOS4aTV One-Command Installer for Jailbroken Apple TV 2nd Gen (AppleTV2,1 / 5.3 / 10B809)
+# bright0nTV One-Command Installer for Jailbroken Apple TV 2nd Gen (AppleTV2,1 / 5.3 / 10B809)
 #
 # Usage:
 #   ./install.sh <apple-tv-ip-or-hostname> [options]
@@ -10,6 +10,7 @@
 #   --key <path>      SSH private key to authenticate as root (optional; password prompt if omitted)
 #   --skip-build      Skip recompiling tweaks/binaries in build/
 #   --with-cydia      Also install/upgrade native iOS 6 Cydia 1.1.30 onto the iOS 6 Home Screen
+#   --no-melder       Don't put the Melder package manager on the iOS 6 Home Screen
 #
 set -euo pipefail
 export COPYFILE_DISABLE=1
@@ -27,6 +28,7 @@ IPSW="$ROOT/iPad2,1_6.1.3_10B329_Restore.ipsw"
 SSH_KEY=""
 SKIP_BUILD=0
 WITH_CYDIA=0
+WITH_MELDER=1
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -34,8 +36,9 @@ while [ $# -gt 0 ]; do
         --key)        SSH_KEY="$2"; shift 2 ;;
         --skip-build) SKIP_BUILD=1; shift ;;
         --with-cydia) WITH_CYDIA=1; shift ;;
+        --no-melder)  WITH_MELDER=0; shift ;;
         -h|--help)
-            sed -n '3,13p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '3,14p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         -*)
@@ -55,7 +58,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "$ATV_HOST" ]; then
-    echo "Usage: $0 <apple-tv-ip-or-hostname> [--ipsw path] [--key path] [--skip-build] [--with-cydia]" >&2
+    echo "Usage: $0 <apple-tv-ip-or-hostname> [--ipsw path] [--key path] [--skip-build] [--with-cydia] [--no-melder]" >&2
     exit 1
 fi
 
@@ -97,7 +100,7 @@ atv_scp() {
 }
 
 echo "================================================================"
-echo "  iOS4aTV Installer -> root@$ATV_HOST"
+echo "  bright0nTV Installer -> root@$ATV_HOST"
 echo "================================================================"
 
 # ------------------------------------------------------------------
@@ -118,11 +121,11 @@ atv_ssh 'if [ -f /var/mobile/Library/Preferences/com.ios4atv.active ] && [ -x /u
     sleep 3
 fi'
 
-# Check required Cydia packages on Apple TV
-echo "  Checking required Cydia packages (mobilesubstrate, ldid, mousesupport, hidsupport)..."
+# Check required packages on Apple TV
+echo "  Checking required packages (mobilesubstrate, ldid, mousesupport, hidsupport, preferenceloader)..."
 atv_ssh '
 MISSING=""
-for pkg in mobilesubstrate ldid jp.ashikase.mousesupport; do
+for pkg in mobilesubstrate ldid jp.ashikase.mousesupport preferenceloader; do
     if ! dpkg -s "$pkg" >/dev/null 2>&1; then
         MISSING="$MISSING $pkg"
     fi
@@ -133,7 +136,7 @@ if [ -n "$MISSING" ]; then
     DEBIAN_FRONTEND=noninteractive apt-get install -y --force-yes $MISSING || true
 fi
 if ! which ldid >/dev/null 2>&1; then
-    echo "ERROR: ldid is required on the Apple TV. Install Link Identity Editor (ldid) from Cydia." >&2
+    echo "ERROR: ldid is required on the Apple TV. Install Link Identity Editor (ldid) from Melder or Cydia." >&2
     exit 1
 fi
 '
@@ -285,6 +288,35 @@ rm -rf "$STAGE"
 
 echo "[6/6] Running on-device installer & restarting AppleTV services..."
 atv_ssh 'chmod +x /tmp/install_on_atv.sh && /bin/bash /tmp/install_on_atv.sh && rm -f /tmp/install_on_atv.sh'
+
+# The Apple TV is back in Apple TV mode here, so /Applications is its real folder. Packages install there, and
+# iOS 6 needs its own copy.
+if [ "$WITH_MELDER" -eq 1 ]; then
+    echo "  Installing Melder into iOS 6 Applications..."
+    atv_ssh '
+    if [ -L /Applications ]; then
+        echo "  WARNING: still in iOS 6 mode, so Melder was not installed." >&2
+        exit 0
+    fi
+    if [ ! -d /Applications/Melder.app ]; then
+        if ! apt-cache show com.koutsie.melder >/dev/null 2>&1; then
+            echo "deb http://repo.k0.tel/ ./" > /etc/apt/sources.list.d/melder.list
+        fi
+        apt-get update >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --force-yes com.koutsie.melder || true
+    fi
+    COPY=/private/var/ios6/Applications_ios6/Melder.app
+    if [ -d /Applications/Melder.app ]; then
+        # Keep a newer copy that was updated from inside iOS 6
+        if [ ! -d "$COPY" ] || [ /Applications/Melder.app/Melder -nt "$COPY/Melder" ]; then
+            rm -rf "$COPY"
+            cp -a /Applications/Melder.app /private/var/ios6/Applications_ios6/
+        fi
+    elif [ ! -d "$COPY" ]; then
+        echo "  WARNING: Melder could not be installed. Run the installer again, or use --with-cydia." >&2
+    fi
+    '
+fi
 
 if [ "$WITH_CYDIA" -eq 1 ]; then
     echo "  Installing/upgrading Cydia 1.1.30 into iOS 6 Applications..."
