@@ -553,11 +553,6 @@ static float ipad_fit_scale(CGSize screen, CGSize content) {
     return sx < sy ? sx : sy;
 }
 
-/* The iPad artwork and layouts stop at 1024pt; only a longer screen needs the widescreen workarounds. */
-static bool is_wider_than_ipad(CGSize screen) {
-    return screen.width > 1024.0f || screen.height > 1024.0f;
-}
-
 static CGRect hook_UIScreen_bounds(id self, SEL _cmd) {
     ensure_four_three_pref_checked();
     CGRect r = {{0, 0}, {1280, 720}};
@@ -599,13 +594,15 @@ static void hook_UIWindow_makeKeyAndVisible(id self, SEL _cmd) {
     ((void (*)(id, SEL))orig_UIWindow_makeKeyAndVisible)(self, _cmd);
     if (g_useFourThreeForCurrentProcess) {
         /* Shrink the iPad-sized window to fit the real screen, centered (0.9375x on 1280x720, 0.703125x for
-           Portrait Setup). When the real screen already is 1024x768 the scale is 1 and this changes nothing. */
+           Portrait Setup). When the real screen already is 1024x768 leave the window alone:
+           centering it would slide windows that start below the status bar up underneath it. */
         CGSize real = { 1280.0f, 720.0f };
         id scr = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIScreen"), sel_registerName("mainScreen"));
         if (scr && orig_UIScreen_bounds) {
             real = ((CGRect (*)(id, SEL))orig_UIScreen_bounds)(scr, sel_registerName("bounds")).size;
         }
         CGSize content = scr ? hook_UIScreen_bounds(scr, sel_registerName("bounds")).size : (CGSize){ 1024.0f, 768.0f };
+        if (real.width == content.width && real.height == content.height) return;
         float s = ipad_fit_scale(real, content);
         CGAffineTransform scale = CGAffineTransformMakeScale(s, s);
         ((void (*)(id, SEL, CGAffineTransform))objc_msgSend)(self, sel_registerName("setTransform:"), scale);
@@ -663,11 +660,6 @@ static void *hook_dlopen(const char *path, int mode) {
 static IMP orig_NavBg_update = NULL;
 static void hook_NavBg_update(id self, SEL _cmd) {
     ((void (*)(id, SEL))orig_NavBg_update)(self, _cmd);
-    id scr = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIScreen"), sel_registerName("mainScreen"));
-    if (scr && orig_UIScreen_bounds &&
-        !is_wider_than_ipad(((CGRect (*)(id, SEL))orig_UIScreen_bounds)(scr, sel_registerName("bounds")).size)) {
-        return; /* Real iPad-sized screen: the stock artwork already fits */
-    }
     id img = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("image"));
     if (!img) {
         int style = ((int (*)(id, SEL))objc_msgSend)(self, sel_registerName("barStyle"));
@@ -935,8 +927,8 @@ static void ios4atv_init(void) {
         dlopen("/System/Library/PrivateFrameworks/UIFoundation.framework/UIFoundation", 1);
     }
 
-    /* Fix black title bars on 1280px widescreen: iOS 6 _UINavigationBarBackground drops its image
-       when bar width exceeds iPad's 1024px; restore the standard iOS 6 iPad bar artwork cleanly! */
+    /* Fix black title bars: iOS 6 _UINavigationBarBackground ends up without its image here, at 1280x720 and
+       also on a real 1024x768 screen (seen in Settings, whose bars are narrower than that); restore the standard iOS 6 iPad bar artwork cleanly! */
     if (strcmp(prog, "SpringBoard") != 0) {
         Class clsNavBg = objc_getClass("_UINavigationBarBackground");
         if (clsNavBg) {
