@@ -916,18 +916,91 @@ static void hook_SBAwayView_setDimmed(id self, SEL _cmd, char dimmed) {
     }
 }
 
+/* Picture Frame as the screen saver. iOS asks for the dark screen before the Lock Screen is ready, and Picture Frame
+   can't start until it is, so start it a moment later. Only when idle: a Lock button press stays on the Lock Screen. */
+#define PICTURE_FRAME "PictureFramePlugin"
+#define PICTURE_FRAME_DELAY 2.0
+#define PICTURE_FRAME_CHECK_DELAY 3.0
+static bool g_idleLock = false;
+
+static void perform_later(id self, const char *selector, double delay) {
+    ((void (*)(id, SEL, SEL, id, double))objc_msgSend)(self, sel_registerName("performSelector:withObject:afterDelay:"),
+                                                       sel_registerName(selector), NULL, delay);
+}
+
+static void cancel_picture_frame(id self) {
+    ((void (*)(id, SEL, id, SEL, id))objc_msgSend)(
+        (id)objc_getClass("NSObject"), sel_registerName("cancelPreviousPerformRequestsWithTarget:selector:object:"),
+        self, sel_registerName("bright0nStartPictureFrame"), NULL);
+}
+
+static char ask_bool(id obj, const char *selector) {
+    return obj ? ((char (*)(id, SEL))objc_msgSend)(obj, sel_registerName(selector)) : 0;
+}
+
+static id picture_frame_name(void) {
+    static CFStringRef name = NULL;
+    if (!name) name = make_cfstr(PICTURE_FRAME);
+    return (id)name;
+}
+
+static bool picture_frame_showing(id self, id awayView) {
+    if (!awayView) return false;
+    id plugin = ((id (*)(id, SEL))objc_msgSend)(awayView, sel_registerName("currentAwayPluginController"));
+    if (!plugin) return false;
+    id name = ((id (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("nameOfPluginController:"), plugin);
+    return name && ((char (*)(id, SEL, id))objc_msgSend)(name, sel_registerName("isEqualToString:"), picture_frame_name());
+}
+
+static void away_start_picture_frame(id self, SEL _cmd) {
+    (void)_cmd;
+    if (!ask_bool(self, "isLocked")) return; /* also keeps awayView from making a new view */
+    id awayView = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("awayView"));
+    bool passcode = ask_bool(awayView, "isShowingDeviceLock");
+    bool available = ask_bool(self, "shouldShowSlideshowButton");
+    bool showing = picture_frame_showing(self, awayView);
+    ios4atv_log("Idle: passcode pad %d, Picture Frame available %d, already showing %d.", passcode, available, showing);
+    if (!awayView || passcode || !available || showing) return;
+    /* Not the slideshow button's own action, which turns a running Picture Frame off */
+    ((void (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("enableLockScreenBundleWithName:"), picture_frame_name());
+    perform_later(self, "bright0nCheckPictureFrame", PICTURE_FRAME_CHECK_DELAY);
+}
+
+static void away_check_picture_frame(id self, SEL _cmd) {
+    (void)_cmd;
+    if (!ask_bool(self, "isLocked")) return;
+    id awayView = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("awayView"));
+    ios4atv_log("Idle: Picture Frame %s.", picture_frame_showing(self, awayView) ? "started" : "did NOT start");
+}
+
+/* Called for every lock. `automatically` is only set when the idle timer did it. */
+static IMP orig_SBAway_frontLocked = NULL;
+static void hook_SBAway_frontLocked(id self, SEL _cmd, char dim, int animation, char automatically, char noSound) {
+    g_idleLock = automatically != 0;
+    cancel_picture_frame(self);
+    ((void (*)(id, SEL, char, int, char, char))orig_SBAway_frontLocked)(self, _cmd, dim, animation, automatically, noSound);
+}
+
+/* Called instead when it is already locked: by the Lock button, or when the Lock Screen has been idle. */
+static IMP orig_SBAway_relock = NULL;
+static void hook_SBAway_relock(id self, SEL _cmd, char buttonPress, char afterCall) {
+    g_idleLock = !buttonPress && !afterCall;
+    cancel_picture_frame(self);
+    ((void (*)(id, SEL, char, char))orig_SBAway_relock)(self, _cmd, buttonPress, afterCall);
+}
+
 static IMP orig_SBAway_dimScreen = NULL;
 static void hook_SBAway_dimScreen(id self, SEL _cmd, char animated) {
-    /* Instead of blanking HDMI when idle, lock to Lock Screen and (when available) start Picture Frame! */
-    char locked = ((char (*)(id, SEL))objc_msgSend)(self, sel_registerName("isLocked"));
-    if (!locked) {
+    (void)_cmd;
+    (void)animated;
+    /* Keep HDMI on: show the Lock Screen, then Picture Frame, instead of a dark screen. */
+    bool idle = g_idleLock; /* locking here must not change why the screen is going dark */
+    if (!ask_bool(self, "isLocked")) {
         ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("lock"));
     }
-    char canSlide = ((char (*)(id, SEL))objc_msgSend)(self, sel_registerName("shouldShowSlideshowButton"));
-    if (canSlide) {
-        ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("handleSlideshowHardwareButton"));
-        ios4atv_log("Idle timeout -> started iOS 6 Lock Screen Picture Frame slideshow (HDMI kept active).");
-    }
+    g_idleLock = idle;
+    cancel_picture_frame(self);
+    if (idle) perform_later(self, "bright0nStartPictureFrame", PICTURE_FRAME_DELAY);
 }
 
 /* MouseSupport unlocks the Lock Screen on any mouse click, with the sound off, by calling attemptUnlock and then
@@ -1781,6 +1854,12 @@ static void ios4atv_init(void) {
         }
         Class clsAway = objc_getClass("SBAwayController");
         if (clsAway) {
+            class_addMethod(clsAway, sel_registerName("bright0nStartPictureFrame"), (IMP)away_start_picture_frame, "v@:");
+            class_addMethod(clsAway, sel_registerName("bright0nCheckPictureFrame"), (IMP)away_check_picture_frame, "v@:");
+            MSHookMessageEx(clsAway, sel_registerName("frontLocked:withAnimation:automatically:disableLockSound:"),
+                            (IMP)hook_SBAway_frontLocked, &orig_SBAway_frontLocked);
+            MSHookMessageEx(clsAway, sel_registerName("relockForButtonPress:afterCall:"),
+                            (IMP)hook_SBAway_relock, &orig_SBAway_relock);
             MSHookMessageEx(clsAway, sel_registerName("dimScreen:"),
                             (IMP)hook_SBAway_dimScreen, &orig_SBAway_dimScreen);
             MSHookMessageEx(clsAway, sel_registerName("attemptUnlock"),

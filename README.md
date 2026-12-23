@@ -22,7 +22,7 @@ Run stock **iOS 6.1.3 (iPad UI)** alongside **Apple TV Software 5.3** on a jailb
   - **Apple Remote (experimental):** The arrows move the mouse pointer (faster while held), the center button taps or unlocks, **Menu** is the **Home** button, and **Play/Pause** is the **Lock** button. Push the pointer against an edge of the screen to scroll that way.
   - **Magic Mouse 1 scrolling (experimental):** Slide a finger on the mouse to scroll whatever is under the pointer. If turning it on ever crashes Bluetooth, it stays off until `/tmp/com.ios4atv.magicmouse.trying` is deleted.
   - **Swipe or tap to unlock:** Choose in **Settings > bright0nTV**. Swipe is the default.
-  - **HDMI Never-Blank & Picture Frame:** Keeps HDMI output active on idle and falls back to the Lock Screen / Picture Frame slideshow instead of blacking out the TV.
+  - **HDMI Never-Blank & Picture Frame:** Keeps HDMI on. When iOS 6 goes idle, it shows the Lock Screen and then the Picture Frame slideshow (if there are photos) instead of a black screen. Locking it yourself stays on the Lock Screen.
 
 ---
 
