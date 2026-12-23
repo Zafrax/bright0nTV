@@ -1,0 +1,15 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ armv7-ios ]
+install-name:    '/usr/lib/libobjc.A.dylib'
+exports:
+  - targets:     [ armv7-ios ]
+    symbols:     [ _objc_getClass, _objc_lookUpClass, _objc_msgSend, _objc_msgSend_stret,
+                   _objc_msgSendSuper2, _sel_registerName, _sel_getName,
+                   _objc_allocateClassPair, _objc_registerClassPair,
+                   _object_getClass, _class_getName, _class_getInstanceMethod,
+                   _class_getClassMethod, _class_addMethod, _class_replaceMethod,
+                   _method_getImplementation, _method_setImplementation,
+                   _method_exchangeImplementations, _method_getTypeEncoding,
+                   _objc_autoreleasePoolPush, _objc_autoreleasePoolPop ]
+...

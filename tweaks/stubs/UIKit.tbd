@@ -1,0 +1,12 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ armv7-ios ]
+install-name:    '/System/Library/Frameworks/UIKit.framework/UIKit'
+exports:
+  - targets:     [ armv7-ios ]
+    symbols:     [ _UIApplicationMain ]
+    objc-classes: [ UIApplication, UIWindow, UIView, UIViewController, UINavigationController,
+                    UITableViewController, UITableView, UITableViewCell, UILabel, UIButton,
+                    UISwitch, UISegmentedControl, UIColor, UIFont, UIScreen, UIDevice,
+                    UIAlertView, UIImage, UIImageView ]
+...

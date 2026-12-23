@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>DYLD_SHARED_CACHE_DIR</key>
+		<string>/private/var/ios6/caches/ipad_cache</string>
+		<key>DYLD_SHARED_CACHE_DONT_VALIDATE</key>
+		<string>1</string>
+		<key>DYLD_SHARED_REGION</key>
+		<string>private</string>
+	</dict>
+	<key>JetsamProperties</key>
+	<dict>
+		<key>JetsamMemoryLimit</key>
+		<integer>2560</integer>
+		<key>JetsamPriority</key>
+		<integer>5</integer>
+	</dict>
+	<key>Label</key>
+	<string>com.apple.TextInput.kbd</string>
+	<key>MachServices</key>
+	<dict>
+		<key>com.apple.TextInput.rdt</key>
+		<true/>
+	</dict>
+	<key>POSIXSpawnType</key>
+	<string>Adaptive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Applications/kbd.app/kbd</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>UserName</key>
+	<string>mobile</string>
+</dict>
+</plist>

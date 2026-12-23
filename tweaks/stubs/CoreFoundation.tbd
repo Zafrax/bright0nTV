@@ -1,0 +1,24 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ armv7-ios ]
+install-name:    '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation'
+exports:
+  - targets:     [ armv7-ios ]
+    symbols:     [ _kCFAllocatorDefault, _kCFBooleanTrue, _kCFBooleanFalse,
+                   _kCFTypeDictionaryKeyCallBacks, _kCFTypeDictionaryValueCallBacks,
+                   _kCFTypeArrayCallBacks, ___CFConstantStringClassReference,
+                   _CFStringCreateWithCString, _CFStringGetCString, _CFStringCompare,
+                   _CFDataCreate, _CFDataGetBytePtr, _CFDataGetLength,
+                   _CFNumberCreate, _CFNumberGetValue,
+                   _CFDictionaryCreate, _CFDictionaryGetValue, _CFDictionarySetValue,
+                   _CFArrayCreate, _CFArrayGetCount, _CFArrayGetValueAtIndex,
+                   _CFPreferencesCopyAppValue, _CFPreferencesSetAppValue, _CFPreferencesAppSynchronize,
+                   _CFNotificationCenterGetDarwinNotifyCenter, _CFNotificationCenterAddObserver,
+                   _CFNotificationCenterPostNotification,
+                   _CFMessagePortCreateLocal, _CFMessagePortCreateRemote,
+                   _CFMessagePortSendRequest, _CFMessagePortIsValid, _CFMessagePortInvalidate,
+                   _CFMessagePortCreateRunLoopSource, _CFRunLoopGetCurrent, _CFRunLoopGetMain,
+                   _CFRunLoopAddSource, _kCFRunLoopCommonModes, _kCFRunLoopDefaultMode,
+                   _CFGetTypeID, _CFStringGetTypeID, _CFNumberGetTypeID, _CFDataGetTypeID,
+                   _CFBooleanGetTypeID, _CFBooleanGetValue, _CFRetain, _CFRelease ]
+...

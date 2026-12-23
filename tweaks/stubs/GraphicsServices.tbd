@@ -1,0 +1,8 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ armv7-ios ]
+install-name:    '/System/Library/PrivateFrameworks/GraphicsServices.framework/GraphicsServices'
+exports:
+  - targets:     [ armv7-ios ]
+    symbols:     [ _GSMainScreenSize, _GSMainScreenScaleFactor, _GSMainScreenOrientation ]
+...

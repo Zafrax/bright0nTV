@@ -1,0 +1,11 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ armv7-ios ]
+install-name:    '/System/Library/Frameworks/Foundation.framework/Foundation'
+exports:
+  - targets:     [ armv7-ios ]
+    symbols:     [ _NSLog ]
+    objc-classes: [ NSObject, NSString, NSNumber, NSArray, NSMutableArray, NSDictionary,
+                    NSMutableDictionary, NSBundle, NSFileManager, NSUserDefaults,
+                    NSNotificationCenter, NSTimer, NSAutoreleasePool ]
+...

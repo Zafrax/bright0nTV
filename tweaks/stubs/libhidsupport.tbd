@@ -1,0 +1,12 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ armv7-ios ]
+install-name:    '/usr/local/lib/libhidsupport.dylib'
+exports:
+  - targets:     [ armv7-ios ]
+    symbols:     [ _hid_inject_mouse_rel_move, _hid_inject_mouse_abs_move,
+                   _hid_inject_mouse_keep_alive, _hid_inject_button_down,
+                   _hid_inject_button_up, _hid_inject_key_down, _hid_inject_key_up,
+                   _hid_inject_remote_down, _hid_inject_remote_up,
+                   _hid_get_screen_dimension ]
+...

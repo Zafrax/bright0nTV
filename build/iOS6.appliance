@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>FRApplianceIdentifier</key>
+	<string>com.apple.frontrow.appliance.ios6</string>
+	<key>FRApplianceName</key>
+	<string>iOS 6</string>
+	<key>FRPrincipalClass</key>
+	<string>iOS6Appliance</string>
+	<key>FRAppliancePreferedOrderValue</key>
+	<integer>7</integer>
+	<key>FRRemoteAppliance</key>
+	<true/>
+	<key>FRApplianceCategoryDescriptors</key>
+	<array>
+		<dict>
+			<key>identifier</key>
+			<string>boot_ios6</string>
+			<key>name</key>
+			<string>Switch to Stock iOS 6</string>
+			<key>preferred-order</key>
+			<integer>1</integer>
+			<key>priority</key>
+			<integer>1</integer>
+			<key>is-store-category</key>
+			<false/>
+			<key>is-network-dependent</key>
+			<false/>
+			<key>is-share-dependent</key>
+			<false/>
+		</dict>
+	</array>
+	<key>FRHideIfNoCategories</key>
+	<false/>
+</dict>
+</plist>

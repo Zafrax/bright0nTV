@@ -1,0 +1,15 @@
+# Donor IPSW & mounted/decrypted rootfs
+*.ipsw
+donor/rootfs_dec.dmg
+donor/048-*.dmg
+donor/mnt/
+
+# Build staging & macOS metadata
+build/staging_ios6/
+build/*.tar
+build/*.tar.gz
+.DS_Store
+._*
+
+# Local SSH keys
+keys/

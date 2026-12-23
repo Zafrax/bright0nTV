@@ -1,0 +1,23 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ armv7-ios ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets:     [ armv7-ios ]
+    symbols:     [ _fopen, _fclose, _fprintf, _fflush, _fgets, _fread, _fwrite,
+                   _printf, _snprintf, _vsnprintf, _puts, _perror, _exit, __exit,
+                   _syslog, _getprogname, _getpid, _getuid, _geteuid, _setuid, _setgid,
+                   _strcmp, _strncmp, _strstr, _strlen, _strdup, _strcpy, _strncpy,
+                   _memcpy, _memset, _memcmp, _malloc, _calloc, _free,
+                   _dlopen, _dlsym, _dlerror, _mprotect, _sys_icache_invalidate,
+                   __dyld_image_count, __dyld_get_image_name, __dyld_get_image_header,
+                   __dyld_get_image_vmaddr_slide, _pthread_mutex_lock, _pthread_mutex_unlock,
+                   _usleep, _sleep, _time, _access, _stat, _lstat, _symlink, _unlink, _rename,
+                   _chmod, _chown, _mkdir, _sync, _reboot,
+                   _opendir, _readdir, _closedir,
+                   _system, _execl, _execv, _fork, _setsid, _waitpid,
+                   _launch_data_alloc, _launch_data_dict_insert, _launch_data_dict_lookup,
+                   _launch_data_get_type, _launch_data_new_string, _launch_msg,
+                   ___stack_chk_fail, ___stack_chk_guard,
+                   ___error, dyld_stub_binder ]
+...
