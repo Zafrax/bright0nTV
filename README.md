@@ -37,8 +37,9 @@ Run stock **iOS 6.1.3 (iPad UI)** alongside **Apple TV Software 5.3** on a jailb
    - **Cydia Substrate** (`mobilesubstrate`)
    - **Link Identity Editor** (`ldid`)
    - **MouseSupport** (`jp.ashikase.mousesupport`, which pulls in `libhidsupport`)
-   - **PreferenceLoader** (`preferenceloader`), for the bright0nTV page in Settings
-   - *(The installer checks for the last four and installs what's missing with `apt-get`.)*
+   - **PreferenceLoader** (`preferenceloader`), for the bright0nTV page in Settings and for MouseSupport
+   - **Cydia** (`cydia`), for the power cut check
+   - *(The installer checks for the last five and installs what's missing with `apt-get`.)*
 2. **Mac** with **Xcode Command Line Tools** (`clang`, `hdiutil`, `unzip`, `tar`, `ssh`, `scp`).
 3. **Donor IPSW:** `iPad2,1_6.1.3_10B329_Restore.ipsw` (iPad 2 Wi-Fi, iOS 6.1.3, build `10B329`) placed in the root of this repository (or passed via `--ipsw`).
 4. **Free Space on Apple TV `/private/var`:** At least ~1.2 GB free on the data partition (`/private/var`).
@@ -121,6 +122,10 @@ Create `/var/mobile/Library/Preferences/com.ios4atv.prefs.plist` with `GlobalFou
 - Finger scrolling is only for the first Magic Mouse.
 - The on-screen keyboard stays hidden while a Bluetooth keyboard is connected, as on a real iPad.
 - Picture Frame doesn't zoom in on faces unless you turn that on in Settings, because face detection doesn't work on the Apple TV.
+- Don't remove these packages in Melder or Cydia:
+  - **Cydia** (`cydia`): it runs the check that brings back Apple TV mode after a power cut. The installer adds it even without `--with-cydia`, which only controls the app on the iOS 6 Home Screen.
+  - **PreferenceLoader** (`preferenceloader`): MouseSupport depends on it, so removing it removes the mouse too.
+- Tweaks that use RocketBootstrap get bright0nTV's own copy, which does the same as the real one on iOS 6. Installing or removing the RocketBootstrap package doesn't touch it, so the mouse keeps working.
 
 ---
 

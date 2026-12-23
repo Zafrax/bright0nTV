@@ -154,11 +154,26 @@ if [ -f "$IOS6/bins/iOS4aTV_settings.plist" ]; then
     chmod 644 /Library/PreferenceLoader/Preferences/iOS4aTV.plist /Library/PreferenceLoader/Preferences/iOS4aTV.png
 fi
 
+# MouseSupport needs /usr/lib/librocketbootstrap.dylib. If another tweak brings the real RocketBootstrap package, dpkg
+# would replace this file, and delete it when that package is removed, which would stop the mouse. A diversion makes dpkg
+# put the package's copy next to ours instead. Ours has the same functions.
 if [ -f "$IOS6/bins/librocketbootstrap.dylib" ]; then
-    cp -f "$IOS6/bins/librocketbootstrap.dylib" /usr/lib/librocketbootstrap.dylib
-    chown root:wheel /usr/lib/librocketbootstrap.dylib
-    ldid -S /usr/lib/librocketbootstrap.dylib
-    chmod 755 /usr/lib/librocketbootstrap.dylib
+    RBS=/usr/lib/librocketbootstrap.dylib
+    DIVERSIONS=/var/lib/dpkg/diversions
+    if ! grep -qx "$RBS" "$DIVERSIONS" 2>/dev/null; then
+        if dpkg -S "$RBS" >/dev/null 2>&1 && [ -e "$RBS" ]; then
+            mv -f "$RBS" "$RBS.package"
+        fi
+        # Each diversion is three lines: the file, where packages put it instead, and ":" for "every package"
+        { cat "$DIVERSIONS" 2>/dev/null || true; printf '%s\n' "$RBS" "$RBS.package" ":"; } > "$DIVERSIONS.ios4atv"
+        chmod 644 "$DIVERSIONS.ios4atv"
+        mv -f "$DIVERSIONS.ios4atv" "$DIVERSIONS"
+    fi
+    cp -f "$IOS6/bins/librocketbootstrap.dylib" "$RBS.new"
+    chown root:wheel "$RBS.new"
+    ldid -S "$RBS.new"
+    chmod 755 "$RBS.new"
+    mv -f "$RBS.new" "$RBS"
 fi
 
 if [ -d "$IOS6/atv_ld_scoped" ]; then

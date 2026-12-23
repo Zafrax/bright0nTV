@@ -130,6 +130,10 @@ for pkg in mobilesubstrate ldid jp.ashikase.mousesupport preferenceloader; do
         MISSING="$MISSING $pkg"
     fi
 done
+# The Cydia package runs the check that puts Apple TV mode back after a power cut. Its app stays off the iOS 6 Home Screen.
+if [ ! -f /usr/libexec/cydia/startup ]; then
+    MISSING="$MISSING cydia"
+fi
 if [ -n "$MISSING" ]; then
     echo "  Installing missing packages:$MISSING"
     apt-get update >/dev/null 2>&1 || true
@@ -137,6 +141,10 @@ if [ -n "$MISSING" ]; then
 fi
 if ! which ldid >/dev/null 2>&1; then
     echo "ERROR: ldid is required on the Apple TV. Install Link Identity Editor (ldid) from Melder or Cydia." >&2
+    exit 1
+fi
+if [ ! -f /usr/libexec/cydia/startup ]; then
+    echo "ERROR: the cydia package is required on the Apple TV, to bring back Apple TV mode after a power cut." >&2
     exit 1
 fi
 '
@@ -298,14 +306,14 @@ if [ "$WITH_MELDER" -eq 1 ]; then
         echo "  WARNING: still in iOS 6 mode, so Melder was not installed." >&2
         exit 0
     fi
-    if [ ! -d /Applications/Melder.app ]; then
+    COPY=/private/var/ios6/Applications_ios6/Melder.app
+    if [ ! -d /Applications/Melder.app ] && [ ! -d "$COPY" ]; then
         if ! apt-cache show com.koutsie.melder >/dev/null 2>&1; then
             echo "deb http://repo.k0.tel/ ./" > /etc/apt/sources.list.d/melder.list
         fi
         apt-get update >/dev/null 2>&1 || true
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --force-yes com.koutsie.melder || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --force-yes --reinstall com.koutsie.melder || true
     fi
-    COPY=/private/var/ios6/Applications_ios6/Melder.app
     if [ -d /Applications/Melder.app ]; then
         # Keep a newer copy that was updated from inside iOS 6
         if [ ! -d "$COPY" ] || [ /Applications/Melder.app/Melder -nt "$COPY/Melder" ]; then
