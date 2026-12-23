@@ -383,6 +383,7 @@ static launch_data_t hook_launch_msg(const launch_data_t d) {
    conflict with hidspringboard.dylib (MouseSupport touch injection)! */
 typedef void *IOHIDEventRef;
 static uint32_t (*fn_IOHIDEventGetType)(IOHIDEventRef) = NULL;
+static uint64_t (*fn_IOHIDEventGetTimeStamp)(IOHIDEventRef) = NULL;
 static CFIndex (*orig_IOHIDEventGetIntegerValue)(IOHIDEventRef, uint32_t) = NULL;
 static CFIndex (*orig_IOHIDEventGetIntegerValueWithOptions)(IOHIDEventRef, uint32_t, uint32_t) = NULL;
 
@@ -441,8 +442,9 @@ typedef struct {
     uint8_t pad[3];
 } MouseSupportEvent;
 
-/* Same messages BTMouseEnabler sends for a Bluetooth mouse: 1 shows the pointer, 0 moves it */
-static void send_to_mousesupport(float dx, float dy, uint32_t buttons) {
+/* Same messages BTMouseEnabler sends for a Bluetooth mouse: 1 shows the pointer, 0 moves it.
+   Returns false if SpringBoard was too busy to take it. If SpringBoard is gone, so is the button state: nothing to retry. */
+static bool send_to_mousesupport(float dx, float dy, uint32_t buttons) {
     static CFMessagePortRef port = NULL;
     static bool shown = false;
     if (!port) {
@@ -450,7 +452,7 @@ static void send_to_mousesupport(float dx, float dy, uint32_t buttons) {
         port = CFMessagePortCreateRemote(kCFAllocatorDefault, name);
         CFRelease(name);
         shown = false;
-        if (!port) return;
+        if (!port) return true;
     }
     int32_t err = 0;
     if (!shown) {
@@ -470,7 +472,9 @@ static void send_to_mousesupport(float dx, float dy, uint32_t buttons) {
         CFMessagePortInvalidate(port);
         CFRelease(port);
         port = NULL;
+        return true;
     }
+    return err == 0;
 }
 
 /* Moves the pointer from its own thread, so a busy SpringBoard never holds up backboardd's input */
@@ -495,12 +499,29 @@ static void *remote_pointer_thread(void *arg) {
         float dy = (state & REMOTE_DOWN ? speed : 0.0f) - (state & REMOTE_UP ? speed : 0.0f);
         uint32_t buttons = state & REMOTE_SELECT ? 1 : 0;
         if ((state & REMOTE_ARROWS) || buttons != sentButtons) {
-            send_to_mousesupport(dx, dy, buttons);
-            sentButtons = buttons;
+            /* A button change that didn't get through is sent again on the next tick */
+            if (send_to_mousesupport(dx, dy, buttons)) sentButtons = buttons;
         }
         usleep(REMOTE_TICK_US);
     }
     return NULL;
+}
+
+/* Whether this is Menu going down again while it is already held, which would count as a second Home press.
+   backboardd reads each event several times, so tell events apart by their time. */
+static bool is_menu_repeat(IOHIDEventRef event, bool down) {
+    static bool held = false;
+    static uint64_t firstTime = 0;
+    uint64_t time = fn_IOHIDEventGetTimeStamp ? fn_IOHIDEventGetTimeStamp(event) : 0;
+    if (!down) {
+        held = false;
+        return false;
+    }
+    if (!held) {
+        held = true;
+        firstTime = time;
+    }
+    return time != firstTime;
 }
 
 /* What backboardd should see for a keyboard event field whose real value is val. read() gets the event's real fields. */
@@ -520,7 +541,10 @@ static CFIndex remap_keyboard_field(CFIndex (*read)(IOHIDEventRef, uint32_t, uin
     }
     if (button) {
         if (field == HID_FIELD_USAGE) note_remote_button(button, read(event, HID_FIELD_DOWN, options) != 0);
-        return val;
+        return field == HID_FIELD_PAGE ? 0x0C : 0; /* used up here: backboardd has its own actions for some of these */
+    }
+    if (remoteMenu && is_menu_repeat(event, read(event, HID_FIELD_DOWN, options) != 0)) {
+        return field == HID_FIELD_PAGE ? 0x0C : 0;
     }
     return field == HID_FIELD_PAGE ? 0x0C /* Consumer */ : 0x40 /* kHIDUsage_Csmr_Menu (Home Button) */;
 }
@@ -757,6 +781,7 @@ static void init_backboardd_hooks(void) {
     ios4atv_log("Hooked launch_msg in backboardd for iPad2,1 dyld shared cache injection.");
 
     fn_IOHIDEventGetType = (uint32_t (*)(IOHIDEventRef))dlsym((void *)(intptr_t)(-2), "IOHIDEventGetType");
+    fn_IOHIDEventGetTimeStamp = (uint64_t (*)(IOHIDEventRef))dlsym((void *)(intptr_t)(-2), "IOHIDEventGetTimeStamp");
     void *getIntSym = dlsym((void *)(intptr_t)(-2), "IOHIDEventGetIntegerValue");
     void *getIntOptSym = dlsym((void *)(intptr_t)(-2), "IOHIDEventGetIntegerValueWithOptions");
     if (fn_IOHIDEventGetType && getIntSym) {
@@ -1056,6 +1081,7 @@ static void init_wallpaper_page_hook(void) {
     if (cls && !orig_PLPhotoLibrary_hasPhoto) {
         MSHookMessageEx(cls, sel_registerName("hasAtLeastOnePhoto"), (IMP)hook_PLPhotoLibrary_hasPhoto,
                         &orig_PLPhotoLibrary_hasPhoto);
+        ios4atv_log("Settings: guarding the wallpaper page.");
     }
 }
 

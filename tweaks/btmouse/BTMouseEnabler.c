@@ -123,7 +123,6 @@ typedef struct {
     int loggedPackets;
     SetReportCallback setReport; /* BTServer's way of sending this device a report */
     void *setReportRefcon;
-    int touchAttempts;
     bool loggedTouch;
 } TrackedHIDDevice;
 
@@ -358,13 +357,33 @@ static bool track_fingers(const uint8_t *touches, int count, bool mouseMoved, ui
    SET_REPORT on the control channel instead, which BTServer can also do. AppleTV2,1 10B809. */
 #define BTSERVER_SEND_DATA  0x001244f8
 #define BTSERVER_SET_REPORT 0x00124378
+#define BTSERVER_SET_REPORT_DONE 0x000793d8
 typedef int (*SendReport)(uint16_t handle, uint8_t type, uint8_t *report, uint16_t length);
 static SendReport orig_sendData = NULL;
 static SendReport fn_setReport = NULL;
 
+/* BTServer disconnects a device that doesn't answer SET_REPORT within its time limit. For our request, no answer only
+   means no scrolling, so report success and keep the mouse connected. */
+static int g_touchHandle = -1; /* the connection our request is waiting on */
+typedef int (*SetReportDone)(uint32_t handle, uint32_t handshake, uint32_t arg2, uint32_t arg3, uint32_t status);
+static SetReportDone orig_setReportDone = NULL;
+static int hook_setReportDone(uint32_t handle, uint32_t handshake, uint32_t arg2, uint32_t arg3, uint32_t status) {
+    if (g_touchHandle >= 0 && handle == (uint32_t)g_touchHandle) {
+        g_touchHandle = -1;
+        char buf[96];
+        snprintf(buf, sizeof(buf), "[BTServer] Magic Mouse answered with handshake 0x%x, status 0x%x", handshake, status);
+        bt_log(buf);
+        status = 0;
+    }
+    return orig_setReportDone(handle, handshake, arg2, arg3, status);
+}
+
 static int hook_sendData(uint16_t handle, uint8_t type, uint8_t *report, uint16_t length) {
     if (type == 3 && report && length == 2 && report[0] == 0xd7) {
+        if (g_touchHandle >= 0) return 0; /* still waiting for the last answer */
+        g_touchHandle = handle;
         int err = fn_setReport(handle, type, report, length);
+        if (err != 0) g_touchHandle = -1;
         char buf[96];
         snprintf(buf, sizeof(buf), "[BTServer] Asked the Magic Mouse for touches, result 0x%x", err);
         bt_log(buf);
@@ -378,14 +397,24 @@ static void init_feature_reports(intptr_t slide) {
                                            0x83, 0xb0, 0x8a, 0x46, 0x13, 0x21, 0x98, 0x46 };
     static const uint8_t setReport[16] = { 0xf0, 0xb5, 0x03, 0xaf, 0x2d, 0xe9, 0x00, 0x05,
                                            0x83, 0xb0, 0x98, 0x46, 0x92, 0x46, 0x0e, 0x46 };
-    if (memcmp((const void *)(slide + BTSERVER_SEND_DATA), sendData, sizeof(sendData)) != 0 ||
+    static const uint8_t reportDone[16] = { 0xb0, 0xb5, 0x02, 0xaf, 0x82, 0xb0, 0x0c, 0x46,
+                                            0x05, 0x46, 0x1a, 0xf0, 0x7b, 0xfd, 0xb9, 0x68 };
+    if (memcmp((const void *)(slide + BTSERVER_SET_REPORT_DONE), reportDone, sizeof(reportDone)) != 0 ||
+        memcmp((const void *)(slide + BTSERVER_SEND_DATA), sendData, sizeof(sendData)) != 0 ||
         memcmp((const void *)(slide + BTSERVER_SET_REPORT), setReport, sizeof(setReport)) != 0) {
         bt_log("[BTServer] Report functions don't match, so no Magic Mouse scrolling.");
         return;
     }
     fn_setReport = (SendReport)((uintptr_t)(slide + BTSERVER_SET_REPORT) | 1);
+    MSHookFunction((void *)((uintptr_t)(slide + BTSERVER_SET_REPORT_DONE) | 1), (void *)hook_setReportDone,
+                   (void **)&orig_setReportDone);
     MSHookFunction((void *)((uintptr_t)(slide + BTSERVER_SEND_DATA) | 1), (void *)hook_sendData, (void **)&orig_sendData);
 }
+
+/* For as long as BTServer runs, not per connection, so a mouse that keeps reconnecting is not asked forever */
+#define MAX_TOUCH_REQUESTS 3
+static int g_touchRequests = 0;
+static bool g_touchGuarded = false; /* this process made TOUCH_TRYING_PATH */
 
 static TrackedHIDDevice *tracked_device(IOHIDUserDeviceRef dev) {
     for (int i = 0; i < MAX_TRACKED_HID; i++) {
@@ -397,25 +426,27 @@ static TrackedHIDDevice *tracked_device(IOHIDUserDeviceRef dev) {
 /* On BTServer's own run loop for this device, where its callback normally runs. Asks again until touches arrive. */
 static void touch_timer(CFRunLoopTimerRef timer, void *info) {
     TrackedHIDDevice *t = tracked_device((IOHIDUserDeviceRef)info);
-    if (!t || !t->setReport || t->loggedTouch || t->touchAttempts >= 3 || access(IOS6_ACTIVE_PATH, F_OK) != 0) {
-        unlink(TOUCH_TRYING_PATH);
+    if (!t || !t->setReport || t->loggedTouch || g_touchRequests >= MAX_TOUCH_REQUESTS ||
+        access(IOS6_ACTIVE_PATH, F_OK) != 0) {
+        if (g_touchGuarded) unlink(TOUCH_TRYING_PATH);
+        g_touchGuarded = false;
         CFRunLoopTimerInvalidate(timer);
         return;
     }
-    if (t->touchAttempts == 0) {
-        if (access(TOUCH_TRYING_PATH, F_OK) == 0) {
-            bt_log("[BTServer] The last attempt to turn on Magic Mouse touches did not finish, so it stays off.");
-            CFRunLoopTimerInvalidate(timer);
-            return;
-        }
-        FILE *f = fopen(TOUCH_TRYING_PATH, "w");
-        if (!f) { /* no way to protect against a crash, so don't try */
+    if (g_touchHandle >= 0) return; /* still waiting for the last answer */
+    if (!g_touchGuarded) {
+        bool failedBefore = access(TOUCH_TRYING_PATH, F_OK) == 0;
+        FILE *f = failedBefore ? NULL : fopen(TOUCH_TRYING_PATH, "w");
+        if (!f) { /* without the file there is no protection against a crash, so don't try */
+            bt_log(failedBefore ? "[BTServer] The last attempt to turn on Magic Mouse touches did not finish, so it stays off."
+                                : "[BTServer] Could not write the Magic Mouse guard file, so scrolling stays off.");
             CFRunLoopTimerInvalidate(timer);
             return;
         }
         fclose(f);
+        g_touchGuarded = true;
     }
-    t->touchAttempts++;
+    g_touchRequests++;
     uint8_t report[2] = { 0xd7, 0x01 };
     t->setReport(t->setReportRefcon, 2, report[0], report, sizeof(report));
 }
@@ -493,7 +524,6 @@ static IOHIDUserDeviceRef hook_IOHIDUserDeviceCreate(CFAllocatorRef allocator, C
         g_tracked[slot].loggedPackets = 0;
         g_tracked[slot].setReport = NULL;
         g_tracked[slot].setReportRefcon = NULL;
-        g_tracked[slot].touchAttempts = 0;
         g_tracked[slot].loggedTouch = false;
     }
 
