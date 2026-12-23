@@ -13,6 +13,7 @@ exports:
                    _dlopen, _dlsym, _dladdr, _dlerror, _mprotect, _sys_icache_invalidate,
                    __dyld_image_count, __dyld_get_image_name, __dyld_get_image_header,
                    __dyld_get_image_vmaddr_slide, _pthread_mutex_lock, _pthread_mutex_unlock,
+                   _pthread_cond_wait, _pthread_cond_signal,
                    _usleep, _sleep, _time, _access, _stat, _lstat, _symlink, _unlink, _rename,
                    _chmod, _chown, _mkdir, _sync, _reboot,
                    _opendir, _readdir, _closedir,

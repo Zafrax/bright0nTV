@@ -32,6 +32,13 @@ extern unsigned long CFBooleanGetTypeID(void);
 extern unsigned long CFNumberGetTypeID(void);
 extern bool CFNumberGetValue(CFNumberRef number, CFIndex theType, void *valuePtr);
 extern bool CFBooleanGetValue(CFBooleanRef boolean);
+typedef const struct __CFData *CFDataRef;
+typedef struct __CFMessagePort *CFMessagePortRef;
+extern CFDataRef CFDataCreate(CFAllocatorRef allocator, const uint8_t *bytes, CFIndex length);
+extern CFMessagePortRef CFMessagePortCreateRemote(CFAllocatorRef allocator, CFStringRef name);
+extern int32_t CFMessagePortSendRequest(CFMessagePortRef remote, int32_t msgid, CFDataRef data, double sendTimeout,
+                                        double rcvTimeout, CFStringRef replyMode, CFDataRef *returnData);
+extern void CFMessagePortInvalidate(CFMessagePortRef port);
 extern CFTypeRef CFRetain(CFTypeRef cf);
 extern void CFRelease(CFTypeRef cf);
 
@@ -365,26 +372,158 @@ static uint32_t (*fn_IOHIDEventGetType)(IOHIDEventRef) = NULL;
 static CFIndex (*orig_IOHIDEventGetIntegerValue)(IOHIDEventRef, uint32_t) = NULL;
 static CFIndex (*orig_IOHIDEventGetIntegerValueWithOptions)(IOHIDEventRef, uint32_t, uint32_t) = NULL;
 
+#define HID_FIELD_PAGE  0x30000 /* kIOHIDEventFieldKeyboardUsagePage */
+#define HID_FIELD_USAGE 0x30001 /* kIOHIDEventFieldKeyboardUsage */
+#define HID_FIELD_DOWN  0x30002 /* kIOHIDEventFieldKeyboardDown */
+
+/* The Apple Remote. AppleTVIR.plugin reports its buttons as keyboard events with usages no Bluetooth keyboard uses for
+   its arrows, so the arrows can move the MouseSupport pointer, the center button can click, and Menu can be Home. */
+enum { REMOTE_UP = 1, REMOTE_DOWN = 2, REMOTE_LEFT = 4, REMOTE_RIGHT = 8, REMOTE_SELECT = 16 };
+#define REMOTE_ARROWS (REMOTE_UP | REMOTE_DOWN | REMOTE_LEFT | REMOTE_RIGHT)
+#define REMOTE_TICK_US 16000
+#define REMOTE_MAX_HOLD_TICKS 900 /* about 15 seconds, in case a release never arrives */
+
+static pthread_mutex_t g_remoteLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_remoteChanged = PTHREAD_COND_INITIALIZER;
+static int g_remoteHeld = 0;    /* buttons down now */
+static int g_remotePressed = 0; /* pressed since the last tick, so a quick press is not missed */
+
+static int remote_button(CFIndex page, CFIndex usage) {
+    if (page == 0x0C) return usage == 0x41 ? REMOTE_SELECT : 0;
+    if (page != 0x01) return 0;
+    switch (usage) {
+        case 0x8C: return REMOTE_UP;
+        case 0x8D: return REMOTE_DOWN;
+        case 0x8B: return REMOTE_LEFT;
+        case 0x8A: return REMOTE_RIGHT;
+        case 0x89: return REMOTE_SELECT; /* older remotes, whose center button is also Play/Pause */
+        default:   return 0;
+    }
+}
+
+static void note_remote_button(int button, bool down) {
+    pthread_mutex_lock(&g_remoteLock);
+    if (down && !(g_remoteHeld & button)) {
+        g_remotePressed |= button;
+        g_remoteHeld |= button;
+    } else if (!down) {
+        g_remoteHeld &= ~button;
+    }
+    pthread_cond_signal(&g_remoteChanged);
+    pthread_mutex_unlock(&g_remoteLock);
+}
+
+/* Points to move per tick: small steps for a tap, faster the longer an arrow is held */
+static float remote_speed(int ticks) {
+    float speed = 2.0f + 0.25f * (float)ticks;
+    return speed > 16.0f ? 16.0f : speed;
+}
+
+typedef struct {
+    float x;
+    float y;
+    uint32_t buttons;
+    uint8_t absolute;
+    uint8_t pad[3];
+} MouseSupportEvent;
+
+/* Same messages BTMouseEnabler sends for a Bluetooth mouse: 1 shows the pointer, 0 moves it */
+static void send_to_mousesupport(float dx, float dy, uint32_t buttons) {
+    static CFMessagePortRef port = NULL;
+    static bool shown = false;
+    if (!port) {
+        CFStringRef name = CFStringCreateWithCString(kCFAllocatorDefault, "jp.ashikase.mousesupport", kCFStringEncodingUTF8);
+        port = CFMessagePortCreateRemote(kCFAllocatorDefault, name);
+        CFRelease(name);
+        shown = false;
+        if (!port) return;
+    }
+    int32_t err = 0;
+    if (!shown) {
+        uint8_t on = 1;
+        CFDataRef data = CFDataCreate(kCFAllocatorDefault, &on, 1);
+        err = CFMessagePortSendRequest(port, 1, data, 0.05, 0.0, NULL, NULL);
+        CFRelease(data);
+        shown = err == 0;
+    }
+    if (err != -3 && err != -4) {
+        MouseSupportEvent event = { dx, dy, buttons, 0, { 0, 0, 0 } };
+        CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const uint8_t *)&event, sizeof(event));
+        err = CFMessagePortSendRequest(port, 0, data, 0.05, 0.0, NULL, NULL);
+        CFRelease(data);
+    }
+    if (err == -3 || err == -4) { /* SpringBoard restarted: look the port up again next time */
+        CFMessagePortInvalidate(port);
+        CFRelease(port);
+        port = NULL;
+    }
+}
+
+/* Moves the pointer from its own thread, so a busy SpringBoard never holds up backboardd's input */
+static void *remote_pointer_thread(void *arg) {
+    (void)arg;
+    int ticks = 0;
+    uint32_t sentButtons = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_remoteLock);
+        while (!g_remoteHeld && !g_remotePressed && !sentButtons) {
+            ticks = 0;
+            pthread_cond_wait(&g_remoteChanged, &g_remoteLock);
+        }
+        if (ticks > REMOTE_MAX_HOLD_TICKS) g_remoteHeld = 0;
+        int state = g_remoteHeld | g_remotePressed;
+        g_remotePressed = 0;
+        pthread_mutex_unlock(&g_remoteLock);
+
+        ticks = state ? ticks + 1 : 0;
+        float speed = remote_speed(ticks);
+        float dx = (state & REMOTE_RIGHT ? speed : 0.0f) - (state & REMOTE_LEFT ? speed : 0.0f);
+        float dy = (state & REMOTE_DOWN ? speed : 0.0f) - (state & REMOTE_UP ? speed : 0.0f);
+        uint32_t buttons = state & REMOTE_SELECT ? 1 : 0;
+        if ((state & REMOTE_ARROWS) || buttons != sentButtons) {
+            send_to_mousesupport(dx, dy, buttons);
+            sentButtons = buttons;
+        }
+        usleep(REMOTE_TICK_US);
+    }
+    return NULL;
+}
+
+/* What backboardd should see for a keyboard event field whose real value is val. read() gets the event's real fields. */
+static CFIndex remap_keyboard_field(CFIndex (*read)(IOHIDEventRef, uint32_t, uint32_t), IOHIDEventRef event,
+                                    uint32_t field, uint32_t options, CFIndex val) {
+    if ((field != HID_FIELD_PAGE && field != HID_FIELD_USAGE) || !event || !fn_IOHIDEventGetType ||
+        fn_IOHIDEventGetType(event) != 3 /* kIOHIDEventTypeKeyboard */) {
+        return val;
+    }
+    CFIndex page = field == HID_FIELD_PAGE ? val : read(event, HID_FIELD_PAGE, options);
+    CFIndex usage = field == HID_FIELD_USAGE ? val : read(event, HID_FIELD_USAGE, options);
+    bool eject = page == 0x0C && usage == 0xB8;
+    bool remoteMenu = page == 0x01 && usage == 0x86;
+    int button = remote_button(page, usage);
+    if ((!eject && !remoteMenu && !button) || access("/var/mobile/Library/Preferences/com.ios4atv.active", F_OK) != 0) {
+        return val;
+    }
+    if (button) {
+        if (field == HID_FIELD_USAGE) note_remote_button(button, read(event, HID_FIELD_DOWN, options) != 0);
+        return val;
+    }
+    return field == HID_FIELD_PAGE ? 0x0C /* Consumer */ : 0x40 /* kHIDUsage_Csmr_Menu (Home Button) */;
+}
+
+static CFIndex read_event_field(IOHIDEventRef event, uint32_t field, uint32_t options) {
+    (void)options;
+    return orig_IOHIDEventGetIntegerValue(event, field);
+}
+
 static CFIndex hook_IOHIDEventGetIntegerValue(IOHIDEventRef event, uint32_t field) {
     CFIndex val = orig_IOHIDEventGetIntegerValue(event, field);
-    if (field == 0x30001 /* kIOHIDEventFieldKeyboardUsage */ && val == 0xB8 /* Eject */ &&
-        event && fn_IOHIDEventGetType && fn_IOHIDEventGetType(event) == 3 /* kIOHIDEventTypeKeyboard */ &&
-        orig_IOHIDEventGetIntegerValue(event, 0x30000 /* UsagePage */) == 0x0C /* Consumer */ &&
-        access("/var/mobile/Library/Preferences/com.ios4atv.active", F_OK) == 0) {
-        return 0x40; /* kHIDUsage_Csmr_Menu (Home Button) */
-    }
-    return val;
+    return remap_keyboard_field(read_event_field, event, field, 0, val);
 }
 
 static CFIndex hook_IOHIDEventGetIntegerValueWithOptions(IOHIDEventRef event, uint32_t field, uint32_t options) {
     CFIndex val = orig_IOHIDEventGetIntegerValueWithOptions(event, field, options);
-    if (field == 0x30001 && val == 0xB8 &&
-        event && fn_IOHIDEventGetType && fn_IOHIDEventGetType(event) == 3 &&
-        orig_IOHIDEventGetIntegerValueWithOptions(event, 0x30000, options) == 0x0C &&
-        access("/var/mobile/Library/Preferences/com.ios4atv.active", F_OK) == 0) {
-        return 0x40; /* kHIDUsage_Csmr_Menu (Home Button) */
-    }
-    return val;
+    return remap_keyboard_field(orig_IOHIDEventGetIntegerValueWithOptions, event, field, options, val);
 }
 
 /* One-shot: list what this version's display classes can do, to find where the finished picture could be scaled
@@ -612,7 +751,11 @@ static void init_backboardd_hooks(void) {
     if (fn_IOHIDEventGetType && getIntOptSym) {
         MSHookFunction(getIntOptSym, (void *)hook_IOHIDEventGetIntegerValueWithOptions, (void **)&orig_IOHIDEventGetIntegerValueWithOptions);
     }
-    ios4atv_log("Hooked IOHIDEventGetIntegerValue in backboardd (Eject 0x0C/0xB8 -> Home 0x0C/0x40).");
+    ios4atv_log("Hooked IOHIDEventGetIntegerValue in backboardd (Eject and remote Menu -> Home 0x0C/0x40).");
+    pthread_t remoteThread;
+    if (pthread_create(&remoteThread, NULL, remote_pointer_thread, NULL) != 0) {
+        ios4atv_log("Remote: could not start the pointer thread.");
+    }
 }
 
 /* =========================================================================
