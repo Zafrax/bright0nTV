@@ -204,10 +204,12 @@ static int gestalt_override_bool(const char *k) {
 /* Set once per process when SpringBoard has put the HDMI output into a real 1024x768 mode (section 6) */
 static bool g_hdmi1024Active = false;
 
-/* The Apple TV reports its panel as 1280x720; keep whichever way round it does so, but at iPad size. */
-static int32_t panel_dimension_for_hdmi1024(int32_t dim) {
-    if (dim == 1280) return 1024;
-    if (dim == 720) return 768;
+/* The Apple TV reports its panel as 1280x720. Give the iPad size instead, the way iOS sees it: 768x1024 when the
+   screen is turned (see apply_display_rotation). */
+static bool g_landscapeActive;
+static int32_t panel_dimension_for_hdmi1024(int32_t dim, bool landscape) {
+    if (dim == 1280) return landscape ? 768 : 1024;
+    if (dim == 720) return landscape ? 1024 : 768;
     return dim;
 }
 
@@ -261,7 +263,7 @@ static CFTypeRef hook_MGCopyAnswer_internal(CFStringRef prop, uint32_t *outErr) 
                     return real;
                 }
                 CFRelease(real);
-                dim = panel_dimension_for_hdmi1024(dim);
+                dim = panel_dimension_for_hdmi1024(dim, g_landscapeActive);
                 return CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &dim);
             }
             int b = gestalt_override_bool(key);
@@ -399,49 +401,150 @@ static void log_display_class_methods(void) {
     }
 }
 
-/* A real iPad's screen is natively portrait (768x1024) and is held sideways for landscape. To get iOS's landscape
-   layouts, turn the logical screen the same way here and have SpringBoard and apps report landscape (section 6).
-   SpringBoard asks for it by writing DISPLAY_ACTIVE_PATH and posting DISPLAY_NOTIFICATION. */
+/* A real iPad has a 1024x768 panel that iOS treats as a 768x1024 screen turned a quarter turn. To get iOS's
+   landscape layouts, do the same here: turn the render output, and tell GraphicsServices the turned size, which
+   is what UIScreen reads. SpringBoard asks for it by writing DISPLAY_ACTIVE_PATH and posting DISPLAY_NOTIFICATION;
+   backboardd answers in DISPLAY_TURNED_PATH. */
 #define DISPLAY_REQUEST_PATH  "/var/mobile/Library/Preferences/com.ios4atv.display"
 #define DISPLAY_ACTIVE_PATH   "/var/mobile/Library/Preferences/com.ios4atv.display.active"
+#define DISPLAY_TURNED_PATH   "/var/mobile/Library/Preferences/com.ios4atv.display.turned"
 #define DISPLAY_ROTATION_PATH "/var/mobile/Library/Preferences/com.ios4atv.display.rotation"
 #define DISPLAY_NOTIFICATION  "com.ios4atv.display.changed"
 
 extern uint32_t notify_register_file_descriptor(const char *name, int *fd, int flags, int *token);
 extern uint32_t notify_post(const char *name);
 
-/* "landscapeLeft", "landscapeRight" (default) or "off" */
-static void read_display_rotation(char *out, size_t outSize) {
-    char buf[32] = {0};
+/* The TV output driver adds a quarter turn when the output is wider than tall, so these CoreAnimation names mean:
+   "portrait" 90 degrees, "portraitUpsideDown" 270, "landscapeRight" none. */
+typedef struct {
+    bool turn;
+    char orientation[24];
+    int angle; /* degrees reported to GraphicsServices */
+} DisplayRotation;
+
+/* DISPLAY_ROTATION_PATH holds "off", or an orientation and an angle: "portrait 90" (default),
+   "portraitUpsideDown 270", ... */
+static DisplayRotation parse_display_rotation(const char *text) {
+    DisplayRotation rot = { true, "portrait", 90 };
+    char name[24] = {0};
+    int angle = 0;
+    int fields = text ? sscanf(text, "%23s %d", name, &angle) : 0;
+    if (fields >= 1 && strcmp(name, "off") == 0) {
+        rot.turn = false;
+    } else if (fields == 2 && (strcmp(name, "portrait") == 0 || strcmp(name, "portraitUpsideDown") == 0) &&
+               angle >= -270 && angle <= 270) {
+        snprintf(rot.orientation, sizeof(rot.orientation), "%s", name);
+        rot.angle = angle;
+    }
+    return rot;
+}
+
+static DisplayRotation read_display_rotation(void) {
+    char buf[48] = {0};
     FILE *f = fopen(DISPLAY_ROTATION_PATH, "r");
     if (f) {
         if (!fgets(buf, sizeof(buf), f)) buf[0] = 0;
         fclose(f);
-        buf[strcspn(buf, "\r\n")] = 0;
     }
-    bool known = strcmp(buf, "landscapeLeft") == 0 || strcmp(buf, "off") == 0;
-    snprintf(out, outSize, "%s", known ? buf : "landscapeRight");
+    return parse_display_rotation(buf);
 }
 
-static void apply_display_rotation(void) {
-    char rotation[32] = "off", line[128];
-    if (access(DISPLAY_ACTIVE_PATH, F_OK) == 0) read_display_rotation(rotation, sizeof(rotation));
-    if (strcmp(rotation, "off") == 0) snprintf(rotation, sizeof(rotation), "portrait");
+/* GSSetMainScreenInfo(width, height, scale, radians). armv7 iOS passes floats in core registers, so taking raw
+   words works whether width and height are integers or floats; the values seen show which they are. */
+static bool g_landscapeActive = false;
+static float g_landscapeRadians = 0.0f;
+static uint32_t g_screenInfo[4];
+static bool g_haveScreenInfo = false;
+static void (*orig_GSSetMainScreenInfo)(uint32_t, uint32_t, uint32_t, uint32_t) = NULL;
 
+static uint32_t float_bits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+static bool is_int_dimension(uint32_t raw) {
+    return raw < 0x10000;
+}
+
+static float dimension_value(uint32_t raw) {
+    float f;
+    if (is_int_dimension(raw)) return (float)raw;
+    memcpy(&f, &raw, sizeof(f));
+    return f;
+}
+
+static uint32_t dimension_like(uint32_t sample, float value) {
+    return is_int_dimension(sample) ? (uint32_t)value : float_bits(value);
+}
+
+static void hook_GSSetMainScreenInfo(uint32_t w, uint32_t h, uint32_t scale, uint32_t radians) {
+    g_screenInfo[0] = w; g_screenInfo[1] = h; g_screenInfo[2] = scale; g_screenInfo[3] = radians;
+    g_haveScreenInfo = true;
+    if (g_landscapeActive && dimension_value(w) > dimension_value(h)) {
+        uint32_t t = w; w = h; h = t;
+        radians = float_bits(g_landscapeRadians);
+    }
+    orig_GSSetMainScreenInfo(w, h, scale, radians);
+}
+
+static void hook_screen_info(void) {
+    void *sym = dlsym((void *)(intptr_t)(-2), "GSSetMainScreenInfo");
+    if (sym) {
+        MSHookFunction(sym, (void *)hook_GSSetMainScreenInfo, (void **)&orig_GSSetMainScreenInfo);
+    } else {
+        ios4atv_log("Display: GSSetMainScreenInfo not found.");
+    }
+}
+
+static void write_turned_answer(const char *text) {
+    FILE *f = fopen(DISPLAY_TURNED_PATH, "w");
+    if (!f) return;
+    fputs(text, f);
+    fclose(f);
+}
+
+/* backboardd only */
+static void apply_display_rotation(void) {
+    static char neutral[24] = "";
+    char line[160];
+    DisplayRotation rot = read_display_rotation();
+    bool turn = rot.turn && access(DISPLAY_ACTIVE_PATH, F_OK) == 0;
+
+    if (!turn && !g_landscapeActive) {
+        write_turned_answer("no\n"); /* Never turned, so there is nothing to put back */
+        return;
+    }
     Class clsServer = objc_getClass("CAWindowServer");
     id server = clsServer ? ((id (*)(id, SEL))objc_msgSend)((id)clsServer, sel_registerName("serverIfRunning")) : NULL;
     id displays = server ? ((id (*)(id, SEL))objc_msgSend)(server, sel_registerName("displays")) : NULL;
-    if (!displays || ((unsigned (*)(id, SEL))objc_msgSend)(displays, sel_registerName("count")) == 0) {
-        ios4atv_log("Display: no window server display to rotate.");
+    if (!orig_GSSetMainScreenInfo || !g_haveScreenInfo || !displays ||
+        ((unsigned (*)(id, SEL))objc_msgSend)(displays, sel_registerName("count")) == 0) {
+        ios4atv_log("Display: cannot turn the screen (no display or no screen info seen).");
         return;
     }
     id display = ((id (*)(id, SEL, unsigned))objc_msgSend)(displays, sel_registerName("objectAtIndex:"), 0);
-    CFStringRef value = make_cfstr(rotation);
+    if (!neutral[0]) { /* What the screen used before we ever changed it */
+        id was = ((id (*)(id, SEL))objc_msgSend)(display, sel_registerName("orientation"));
+        if (!was || !CFStringGetCString((CFStringRef)was, neutral, sizeof(neutral), kCFStringEncodingUTF8)) {
+            snprintf(neutral, sizeof(neutral), "landscapeRight");
+        }
+    }
+    const char *target = turn ? rot.orientation : neutral;
+    CFStringRef value = CFStringCreateWithCString(kCFAllocatorDefault, target, kCFStringEncodingUTF8);
     ((void (*)(id, SEL, id))objc_msgSend)(display, sel_registerName("setOrientation:"), (id)value);
     CFRelease(value);
+
+    g_landscapeActive = turn;
+    g_landscapeRadians = (float)rot.angle * 3.14159265f / 180.0f;
+    /* The mode may have changed since this was last set, so take the size from the display itself */
     CGRect b = ((CGRect (*)(id, SEL))objc_msgSend_stret)(display, sel_registerName("bounds"));
-    snprintf(line, sizeof(line), "Display: rotation set to %s, screen is now %dx%d.",
-             rotation, (int)b.size.width, (int)b.size.height);
+    hook_GSSetMainScreenInfo(dimension_like(g_screenInfo[0], b.size.width),
+                             dimension_like(g_screenInfo[1], b.size.height),
+                             g_screenInfo[2], turn ? g_screenInfo[3] : float_bits(0.0f));
+    write_turned_answer(turn ? "yes\n" : "no\n");
+    snprintf(line, sizeof(line), "Display: output %dx%d, was %s, now %s, reported angle %d.",
+             (int)b.size.width, (int)b.size.height, neutral, target, turn ? rot.angle : 0);
     ios4atv_log(line);
 }
 
@@ -459,6 +562,7 @@ static void *display_rotation_thread(void *arg) {
 
 static void init_backboardd_hooks(void) {
     log_display_class_methods();
+    hook_screen_info();
     pthread_t rotationThread;
     if (pthread_create(&rotationThread, NULL, display_rotation_thread, NULL) != 0) {
         ios4atv_log("Display: could not start the rotation listener.");
@@ -849,18 +953,20 @@ static void log_display_modes(id display) {
 
 /* Interface and device orientation share the value 4 here: landscape, as reported while the screen is turned */
 #define UI_ORIENTATION_LANDSCAPE 4
-static bool g_landscapeActive = false;
 
-static bool display_is_turned(id display) {
-    CGRect b = ((CGRect (*)(id, SEL))objc_msgSend_stret)(display, sel_registerName("bounds"));
-    return b.size.height > b.size.width;
-}
-
-/* Ask backboardd to turn the logical screen to match DISPLAY_ACTIVE_PATH, and wait up to 3 seconds for it. */
-static bool request_display_turned(id display, bool turned) {
+/* Ask backboardd to match DISPLAY_ACTIVE_PATH, and wait up to 3 seconds for its answer.
+   Returns whether the screen is turned now. */
+static bool request_display_rotation(void) {
+    unlink(DISPLAY_TURNED_PATH);
     notify_post(DISPLAY_NOTIFICATION);
     for (int i = 0; i < 30; i++) {
-        if (display_is_turned(display) == turned) return true;
+        char buf[8] = {0};
+        FILE *f = fopen(DISPLAY_TURNED_PATH, "r");
+        if (f) {
+            if (!fgets(buf, sizeof(buf), f)) buf[0] = 0;
+            fclose(f);
+            if (strchr(buf, '\n')) return strncmp(buf, "yes", 3) == 0; /* A complete line, not a partial write */
+        }
         usleep(100000);
     }
     return false;
@@ -900,13 +1006,13 @@ static void apply_display_request(void) {
     if (request != DISPLAY_REQUEST_720P) {
         if (switch_display_mode(display, 1024, 768)) {
             if (write_active_marker("1024x768\n")) {
-                char rotation[32];
+                DisplayRotation rot = read_display_rotation();
                 g_hdmi1024Active = true;
-                read_display_rotation(rotation, sizeof(rotation));
-                if (strcmp(rotation, "off") == 0) return;
-                if (request_display_turned(display, true) && write_active_marker("1024x768 landscape\n")) {
+                bool turned = request_display_rotation();
+                if (turned && write_active_marker("1024x768 landscape\n")) {
                     g_landscapeActive = true;
-                } else {
+                    g_landscapeRadians = (float)rot.angle * 3.14159265f / 180.0f;
+                } else if (rot.turn) {
                     ios4atv_log("Display: the screen did not turn; staying in the upright layout.");
                 }
                 return;
@@ -917,7 +1023,7 @@ static void apply_display_request(void) {
     /* backboardd keeps the last mode when only SpringBoard restarts, so put 720p back after a trial.
        Never touch a mode that we did not set. */
     if ((wasOurs || request != DISPLAY_REQUEST_720P) && display_is_in_mode(display, 1024, 768)) {
-        request_display_turned(display, false);
+        request_display_rotation();
         switch_display_mode(display, 1280, 720);
     }
 }
@@ -940,6 +1046,7 @@ static void hook_SBLock_override(id self, SEL _cmd, id reason, int orientation) 
 }
 
 static void init_landscape_hooks(bool isSpringBoard) {
+    hook_screen_info();
     void *nonFlat = dlsym((void *)(intptr_t)(-2), "BKHIDServicesGetNonFlatDeviceOrientation");
     if (nonFlat) {
         MSHookFunction(nonFlat, (void *)hook_BKHIDServicesGetNonFlatDeviceOrientation,
@@ -1039,6 +1146,7 @@ static void ios4atv_init(void) {
     } else {
         g_hdmi1024Active = access(DISPLAY_ACTIVE_PATH, F_OK) == 0;
         g_landscapeActive = active_marker_says_landscape();
+        g_landscapeRadians = (float)read_display_rotation().angle * 3.14159265f / 180.0f;
     }
     if (g_landscapeActive) {
         init_landscape_hooks(strcmp(prog, "SpringBoard") == 0);
