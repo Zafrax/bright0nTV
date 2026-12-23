@@ -246,7 +246,7 @@ cp -a "$DONOR_MNT/System/Library/PrivateFrameworks" "$STAGE/root_stash/PrivateFr
 for sdir in TextInput LinguisticData PreferenceBundles AccessibilityBundles \
             SpringBoardPlugins WeeAppPlugins BulletinBoardPlugins SetupAssistantBundles \
             KeyboardLayouts SocialServices Accounts DataClassMigrators LocationBundles \
-            MediaStreamPlugins SyncBundles UserEventPlugins "Operator Bundles" UsageBundles; do
+            MediaStreamPlugins SyncBundles UserEventPlugins "Operator Bundles" UsageBundles Audio; do
     [ -e "$DONOR_MNT/System/Library/$sdir" ] && cp -a "$DONOR_MNT/System/Library/$sdir" "$STAGE/root_stash/SystemLibrary/"
 done
 

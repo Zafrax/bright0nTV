@@ -56,7 +56,7 @@ ln -sfn "$IOS6/root_stash/CoreServices/VoiceOverTouch.app" /System/Library/CoreS
 # ONLY link UI-scoped SystemLibrary bundles (never UserEventPlugins or DataClassMigrators!)
 for base in TextInput LinguisticData PreferenceBundles AccessibilityBundles \
             SpringBoardPlugins WeeAppPlugins BulletinBoardPlugins SetupAssistantBundles \
-            KeyboardLayouts "Operator Bundles" UsageBundles; do
+            KeyboardLayouts "Operator Bundles" UsageBundles Audio; do
     sdir="$IOS6/root_stash/SystemLibrary/$base"
     [ -e "$sdir" ] || continue
     target="/System/Library/$base"
