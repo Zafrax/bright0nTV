@@ -959,6 +959,49 @@ static bool responds(id obj, const char *selector) {
                                                          sel_registerName(selector));
 }
 
+/* Lock Screen plugins (Picture Frame, music artwork) have their code only in the iPad's dyld cache, under the folder's
+   original path. On the TV that folder is a link, so NSBundle looks for the code under the wrong path and gives up.
+   Load it by its original path instead. Other plugins, such as the phone ones, must keep failing. */
+#define SPRINGBOARD_PLUGINS "/System/Library/SpringBoardPlugins"
+#define LOCK_PLUGIN_SUFFIX ".lockbundle"
+
+static bool bundle_info(id bundle, const char *key, char *out, CFIndex size) {
+    CFStringRef name = make_cfstr(key);
+    id value = ((id (*)(id, SEL, id))objc_msgSend)(bundle, sel_registerName("objectForInfoDictionaryKey:"), (id)name);
+    CFRelease(name);
+    return value && CFGetTypeID((CFTypeRef)value) == CFStringGetTypeID() &&
+           CFStringGetCString((CFStringRef)value, out, size, kCFStringEncodingUTF8);
+}
+
+static Class load_lock_plugin(const char *name) {
+    char path[256], executable[96], className[96];
+    snprintf(path, sizeof(path), SPRINGBOARD_PLUGINS "/%s", name);
+    CFStringRef bundlePath = make_cfstr(path);
+    id bundle = ((id (*)(id, SEL, id))objc_msgSend)((id)objc_getClass("NSBundle"), sel_registerName("bundleWithPath:"), (id)bundlePath);
+    CFRelease(bundlePath);
+    if (!bundle || !bundle_info(bundle, "CFBundleExecutable", executable, sizeof(executable)) ||
+        !bundle_info(bundle, "NSPrincipalClass", className, sizeof(className))) return NULL;
+    snprintf(path, sizeof(path), SPRINGBOARD_PLUGINS "/%s/%s", name, executable);
+    if (!dlopen(path, 1 /* RTLD_LAZY */)) return NULL;
+    Class cls = objc_getClass(className);
+    /* The Lock Screen asks every plugin for this */
+    return cls && class_getInstanceMethod(cls, sel_registerName("rootViewController")) ? cls : NULL;
+}
+
+static IMP orig_SBPluginManager_loadPluginNamed = NULL;
+static Class hook_SBPluginManager_loadPluginNamed(id self, SEL _cmd, id name) {
+    Class loaded = ((Class (*)(id, SEL, id))orig_SBPluginManager_loadPluginNamed)(self, _cmd, name);
+    char buf[128];
+    if (loaded || !name || !CFStringGetCString((CFStringRef)name, buf, sizeof(buf), kCFStringEncodingUTF8)) return loaded;
+    size_t length = strlen(buf), suffix = strlen(LOCK_PLUGIN_SUFFIX);
+    if (length <= suffix || strcmp(buf + length - suffix, LOCK_PLUGIN_SUFFIX) != 0) return NULL;
+    loaded = load_lock_plugin(buf);
+    char msg[256];
+    snprintf(msg, sizeof(msg), "Lock Screen plugin %s: %s.", buf, loaded ? class_getName(loaded) : "couldn't load it");
+    ios4atv_log(msg);
+    return loaded;
+}
+
 /* How far Picture Frame got: whether its code loaded, whether the Lock Screen took it, whether it is ready to be shown,
    and how many photos it found. */
 static void log_picture_frame(id self, const char *when) {
@@ -2089,6 +2132,11 @@ static void ios4atv_init(void) {
         if (clsAwayView) {
             MSHookMessageEx(clsAwayView, sel_registerName("setDimmed:"),
                             (IMP)hook_SBAwayView_setDimmed, &orig_SBAwayView_setDimmed);
+        }
+        Class clsPlugins = objc_getClass("SBPluginManager");
+        if (clsPlugins) {
+            MSHookMessageEx(clsPlugins, sel_registerName("loadPluginNamed:"),
+                            (IMP)hook_SBPluginManager_loadPluginNamed, &orig_SBPluginManager_loadPluginNamed);
         }
         Class clsAway = objc_getClass("SBAwayController");
         if (clsAway) {
