@@ -959,7 +959,10 @@ static void away_start_picture_frame(id self, SEL _cmd) {
     bool passcode = ask_bool(awayView, "isShowingDeviceLock");
     bool available = ask_bool(self, "shouldShowSlideshowButton");
     bool showing = picture_frame_showing(self, awayView);
-    ios4atv_log("Idle: passcode pad %d, Picture Frame available %d, already showing %d.", passcode, available, showing);
+    char msg[128];
+    snprintf(msg, sizeof(msg), "Idle: passcode pad %d, Picture Frame available %d, already showing %d.",
+             passcode, available, showing);
+    ios4atv_log(msg);
     if (!awayView || passcode || !available || showing) return;
     /* Not the slideshow button's own action, which turns a running Picture Frame off */
     ((void (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("enableLockScreenBundleWithName:"), picture_frame_name());
@@ -970,7 +973,8 @@ static void away_check_picture_frame(id self, SEL _cmd) {
     (void)_cmd;
     if (!ask_bool(self, "isLocked")) return;
     id awayView = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("awayView"));
-    ios4atv_log("Idle: Picture Frame %s.", picture_frame_showing(self, awayView) ? "started" : "did NOT start");
+    ios4atv_log(picture_frame_showing(self, awayView) ? "Idle: Picture Frame started."
+                                                      : "Idle: Picture Frame did NOT start.");
 }
 
 /* Called for every lock. `automatically` is only set when the idle timer did it. */
