@@ -872,6 +872,11 @@ static void *hook_dlopen(const char *path, int mode) {
     return NULL;
 }
 
+static bool object_responds(id obj, const char *sel) {
+    return obj && ((char (*)(id, SEL, SEL))objc_msgSend)(obj, sel_registerName("respondsToSelector:"),
+                                                         sel_registerName(sel));
+}
+
 /* UIKit asks MobileGestalt for the device class once per process and keeps the answer. If something asks before our
    hook is in, UIKit stays an Apple TV there and skips Shared~ipad.artwork, which leaves title bars black.
    Unslid addresses in the 6.1.3 (10B329) iPad2,1 shared cache. */
@@ -982,11 +987,6 @@ static void describe_object(id obj, char *out, size_t outSize) {
     if (!desc || !CFStringGetCString((CFStringRef)desc, out, (CFIndex)outSize, kCFStringEncodingUTF8)) {
         snprintf(out, outSize, "(none)");
     }
-}
-
-static bool object_responds(id obj, const char *sel) {
-    return obj && ((char (*)(id, SEL, SEL))objc_msgSend)(obj, sel_registerName("respondsToSelector:"),
-                                                         sel_registerName(sel));
 }
 
 static id current_display_mode(id display) {
