@@ -411,7 +411,7 @@ static void init_feature_reports(intptr_t slide) {
     MSHookFunction((void *)((uintptr_t)(slide + BTSERVER_SEND_DATA) | 1), (void *)hook_sendData, (void **)&orig_sendData);
 }
 
-/* For as long as BTServer runs, not per connection, so a mouse that keeps reconnecting is not asked forever */
+/* Counted across connections until touches arrive, so a mouse that keeps reconnecting is not asked forever */
 #define MAX_TOUCH_REQUESTS 3
 static int g_touchRequests = 0;
 static bool g_touchGuarded = false; /* this process made TOUCH_TRYING_PATH */
@@ -557,6 +557,7 @@ static IOReturn hook_IOHIDUserDeviceHandleReport(IOHIDUserDeviceRef device, cons
                     if (report[0] == MAGIC_MOUSE_TOUCH_REPORT && reportLength >= 6 && (reportLength - 6) % 8 == 0) {
                         if (!g_tracked[i].loggedTouch) {
                             g_tracked[i].loggedTouch = true;
+                            g_touchRequests = 0; /* it works, so ask again after the mouse sleeps */
                             bt_log("[BTServer] Magic Mouse touches are on.");
                         }
                         dx = (int16_t)sign_extend((uint32_t)report[1] | (uint32_t)(report[3] & 0x0c) << 6, 10);
