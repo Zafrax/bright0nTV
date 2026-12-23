@@ -78,6 +78,7 @@ extern id objc_msgSend(id self, SEL op, ...);
 typedef struct objc_method *Method;
 extern Method *class_copyMethodList(Class cls, unsigned int *outCount);
 extern Method class_getInstanceMethod(Class cls, SEL name);
+extern Method class_getClassMethod(Class cls, SEL name);
 extern SEL method_getName(Method m);
 extern const char *method_getTypeEncoding(Method m);
 extern const char *sel_getName(SEL sel);
@@ -984,8 +985,12 @@ static Class load_lock_plugin(const char *name) {
     snprintf(path, sizeof(path), SPRINGBOARD_PLUGINS "/%s/%s", name, executable);
     if (!dlopen(path, 1 /* RTLD_LAZY */)) return NULL;
     Class cls = objc_getClass(className);
-    /* The Lock Screen asks every plugin for this */
-    return cls && class_getInstanceMethod(cls, sel_registerName("rootViewController")) ? cls : NULL;
+    /* The same check as SpringBoard's own, and the class method the Lock Screen calls next */
+    void *(*getProtocol)(const char *) = (void *(*)(const char *))dlsym((void *)(intptr_t)(-2), "objc_getProtocol");
+    void *protocol = getProtocol ? getProtocol("SBPluginBundleController") : NULL;
+    if (!cls || !protocol || !class_getClassMethod(cls, sel_registerName("rootViewController"))) return NULL;
+    bool conforms = ((char (*)(id, SEL, void *))objc_msgSend)((id)cls, sel_registerName("conformsToProtocol:"), protocol);
+    return conforms ? cls : NULL;
 }
 
 static IMP orig_SBPluginManager_loadPluginNamed = NULL;
