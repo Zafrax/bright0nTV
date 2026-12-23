@@ -119,6 +119,7 @@ Create `/var/mobile/Library/Preferences/com.ios4atv.prefs.plist` with `GlobalFou
 
 - Setup and other portrait-only apps haven't been checked on the turned iPad screen.
 - With the iPad screen on and rotation set to `off`, the bottom 48 points can't be clicked.
+- The mouse pointer hides after 5 seconds without use. This only works with the MouseSupport version this was written for.
 - Finger scrolling is only for the first Magic Mouse.
 - The on-screen keyboard stays hidden while a Bluetooth keyboard is connected, as on a real iPad.
 - Picture Frame doesn't zoom in on faces unless you turn that on in Settings, because face detection doesn't work on the Apple TV.

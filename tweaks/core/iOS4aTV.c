@@ -91,6 +91,7 @@ extern const char *method_getTypeEncoding(Method m);
 extern const char *sel_getName(SEL sel);
 extern const char *class_getName(Class cls);
 extern Class object_getClass(id obj);
+extern IMP method_getImplementation(Method method);
 extern void *object_getInstanceVariable(id obj, const char *name, void **outValue);
 extern bool class_addMethod(Class cls, SEL name, IMP imp, const char *types);
 extern void *objc_autoreleasePoolPush(void);
@@ -1833,13 +1834,71 @@ static void finger_scroll(const ScrollMessage *message) {
     if (pastEdge && movedX * movedX + movedY * movedY > TAP_WANDER * TAP_WANDER) end_scroll();
 }
 
+/* MouseSupport never hides its pointer, so hide it when the mouse and remote have been still for a while. Only its picture
+   is hidden: turning MouseSupport off with setMousePointerEnabled: would throw the pointer away, and moving the mouse
+   doesn't bring it back. The picture is only in a global, at a fixed place in the MouseSupport this was written for. */
+#define POINTER_HIDE_AFTER 5.0 /* seconds */
+#define MOUSESUPPORT_SET_ENABLED 0x5e10
+#define MOUSESUPPORT_POINTER_VIEW 0x833c
+static CFRunLoopTimerRef g_pointerTimer = NULL; /* exists while the pointer is shown */
+static double g_pointerUsed = 0;
+static bool g_pointerPressed = false;
+
+static id pointer_view(void) {
+    static uintptr_t base = 0;
+    static bool looked = false;
+    if (!looked) {
+        looked = true;
+        SEL setEnabled = sel_registerName("setMousePointerEnabled:");
+        Method method = class_getInstanceMethod(objc_getClass("SpringBoard"), setEnabled);
+        void *imp = method ? (void *)method_getImplementation(method) : NULL;
+        Dl_info info;
+        if (imp && is_mousesupport_address(imp) && dladdr(imp, &info) &&
+            ((uintptr_t)imp & ~(uintptr_t)1) - (uintptr_t)info.dli_fbase == MOUSESUPPORT_SET_ENABLED) {
+            base = (uintptr_t)info.dli_fbase;
+        } else {
+            ios4atv_log("Pointer: unknown MouseSupport version, so it won't hide.");
+        }
+    }
+    id view = base ? *(id *)(base + MOUSESUPPORT_POINTER_VIEW) : NULL;
+    return view && object_getClass(view) == objc_getClass("UIImageView") ? view : NULL;
+}
+
+static void set_pointer_hidden(bool hidden) {
+    id view = pointer_view();
+    if (view) ((void (*)(id, SEL, char))objc_msgSend)(view, sel_registerName("setHidden:"), hidden);
+}
+
+static void pointer_timer(CFRunLoopTimerRef timer, void *info) {
+    (void)info;
+    if (g_pointerPressed || g_scrolling || CFAbsoluteTimeGetCurrent() - g_pointerUsed < POINTER_HIDE_AFTER) return;
+    set_pointer_hidden(true);
+    CFRunLoopTimerInvalidate(timer);
+    CFRelease(timer);
+    g_pointerTimer = NULL;
+}
+
+static void pointer_used(void) {
+    g_pointerUsed = CFAbsoluteTimeGetCurrent();
+    if (g_pointerTimer) return;
+    set_pointer_hidden(false);
+    g_pointerTimer = CFRunLoopTimerCreate(kCFAllocatorDefault, g_pointerUsed + 1.0, 1.0, 0, 0, pointer_timer, NULL);
+    if (g_pointerTimer) CFRunLoopAddTimer(CFRunLoopGetMain(), g_pointerTimer, kCFRunLoopCommonModes);
+}
+
 /* A click while the scroll finger is still down would only move that finger, and end up where the scroll began. */
 static IMP orig_SB_handleMouse = NULL;
 static void hook_SB_handleMouse(id self, SEL _cmd, CGPoint point, int buttons) {
     static int before = 0;
+    static CGPoint last = { -1.0f, -1.0f };
+    /* Some mice keep reporting while they lie still */
+    bool used = point.x != last.x || point.y != last.y || buttons != before;
     if (buttons && !before) end_scroll();
     before = buttons;
+    last = point;
     ((void (*)(id, SEL, CGPoint, int))orig_SB_handleMouse)(self, _cmd, point, buttons);
+    g_pointerPressed = buttons != 0;
+    if (used) pointer_used();
 }
 
 /* How far along one axis a drag should go when the pointer is pushed by d at position p: only at that edge, and the
@@ -1890,6 +1949,7 @@ static CFDataRef scroll_message(CFMessagePortRef port, int32_t msgid, CFDataRef 
     ScrollMessage message;
     memcpy(&message, CFDataGetBytePtr(data), sizeof(message));
     g_lastScrollTime = CFAbsoluteTimeGetCurrent();
+    pointer_used();
     if (msgid == MESSAGE_REMOTE_SELECT) {
         remote_unlock();
     } else if (message.phase == SCROLL_END) {
