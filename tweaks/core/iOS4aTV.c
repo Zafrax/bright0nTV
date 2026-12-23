@@ -56,6 +56,7 @@ extern SEL sel_registerName(const char *str);
 extern id objc_msgSend(id self, SEL op, ...);
 typedef struct objc_method *Method;
 extern Method *class_copyMethodList(Class cls, unsigned int *outCount);
+extern Method class_getInstanceMethod(Class cls, SEL name);
 extern SEL method_getName(Method m);
 extern const char *method_getTypeEncoding(Method m);
 extern const char *sel_getName(SEL sel);
@@ -206,7 +207,7 @@ static bool g_hdmi1024Active = false;
 
 /* The Apple TV reports its panel as 1280x720. Give the iPad size instead, the way iOS sees it: 768x1024 when the
    screen is turned (see apply_display_rotation). */
-static bool g_landscapeActive;
+static int g_landscapeOrientation;
 static int32_t panel_dimension_for_hdmi1024(int32_t dim, bool landscape) {
     if (dim == 1280) return landscape ? 768 : 1024;
     if (dim == 720) return landscape ? 1024 : 768;
@@ -263,7 +264,7 @@ static CFTypeRef hook_MGCopyAnswer_internal(CFStringRef prop, uint32_t *outErr) 
                     return real;
                 }
                 CFRelease(real);
-                dim = panel_dimension_for_hdmi1024(dim, g_landscapeActive);
+                dim = panel_dimension_for_hdmi1024(dim, g_landscapeOrientation != 0);
                 return CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &dim);
             }
             int b = gestalt_override_bool(key);
@@ -401,10 +402,11 @@ static void log_display_class_methods(void) {
     }
 }
 
-/* A real iPad has a 1024x768 panel that iOS treats as a 768x1024 screen turned a quarter turn. To get iOS's
-   landscape layouts, do the same here: turn the render output, and give backboardd the turned size. It passes that
-   to every app's GraphicsServices, which is what UIScreen reads, and uses it to place touches. SpringBoard asks for it by writing DISPLAY_ACTIVE_PATH and posting DISPLAY_NOTIFICATION;
-   backboardd answers in DISPLAY_TURNED_PATH. */
+/* The first iPad has a 1024x768 panel that iOS treats as a 768x1024 screen turned a quarter turn, and iOS 6 still
+   supports that: backboardd reports the turned size and an angle, apps pass both to GraphicsServices, and UIKit
+   turns each window by that angle. Doing the same here gives iOS's landscape layouts, upright on the TV.
+   SpringBoard asks for it by writing DISPLAY_ACTIVE_PATH and posting DISPLAY_NOTIFICATION; backboardd answers in
+   DISPLAY_TURNED_PATH. */
 #define DISPLAY_REQUEST_PATH  "/var/mobile/Library/Preferences/com.ios4atv.display"
 #define DISPLAY_ACTIVE_PATH   "/var/mobile/Library/Preferences/com.ios4atv.display.active"
 #define DISPLAY_TURNED_PATH   "/var/mobile/Library/Preferences/com.ios4atv.display.turned"
@@ -414,33 +416,24 @@ static void log_display_class_methods(void) {
 extern uint32_t notify_register_file_descriptor(const char *name, int *fd, int flags, int *token);
 extern uint32_t notify_post(const char *name);
 
-/* The TV output driver adds a quarter turn when the output is wider than tall, so these CoreAnimation names mean:
-   "portrait" 90 degrees, "portraitUpsideDown" 270, "landscapeRight" none. */
+#define UI_ORIENTATION_PORTRAIT         1
+#define UI_ORIENTATION_LANDSCAPE_RIGHT  3
+#define UI_ORIENTATION_LANDSCAPE_LEFT   4
+
 typedef struct {
-    bool turn;
-    char orientation[24];
-    int angle; /* degrees reported to GraphicsServices */
+    int degrees;     /* Panel angle for backboardd: 0 leaves the screen upright */
+    int orientation; /* The interface orientation that looks upright at that angle */
 } DisplayRotation;
 
-/* DISPLAY_ROTATION_PATH holds "off", or an orientation and an angle: "portrait 90" (default),
-   "portraitUpsideDown 270", ... */
+/* DISPLAY_ROTATION_PATH holds "off", "90" or "270" (default) */
 static DisplayRotation parse_display_rotation(const char *text) {
-    DisplayRotation rot = { true, "portrait", 90 };
-    char name[24] = {0};
-    int angle = 0;
-    int fields = text ? sscanf(text, "%23s %d", name, &angle) : 0;
-    if (fields >= 1 && strcmp(name, "off") == 0) {
-        rot.turn = false;
-    } else if (fields == 2 && (strcmp(name, "portrait") == 0 || strcmp(name, "portraitUpsideDown") == 0) &&
-               (angle == 90 || angle == 270)) {
-        snprintf(rot.orientation, sizeof(rot.orientation), "%s", name);
-        rot.angle = angle;
-    }
-    return rot;
+    if (strncmp(text, "off", 3) == 0) return (DisplayRotation){ 0, UI_ORIENTATION_PORTRAIT };
+    if (strncmp(text, "90", 2) == 0) return (DisplayRotation){ 90, UI_ORIENTATION_LANDSCAPE_RIGHT };
+    return (DisplayRotation){ 270, UI_ORIENTATION_LANDSCAPE_LEFT };
 }
 
 static DisplayRotation read_display_rotation(void) {
-    char buf[48] = {0};
+    char buf[16] = {0};
     FILE *f = fopen(DISPLAY_ROTATION_PATH, "r");
     if (f) {
         if (!fgets(buf, sizeof(buf), f)) buf[0] = 0;
@@ -449,12 +442,8 @@ static DisplayRotation read_display_rotation(void) {
     return parse_display_rotation(buf);
 }
 
-/* GSSetMainScreenInfo(width, height, scale, radians). armv7 iOS passes floats in core registers, so taking raw
-   words works whether width and height are integers or floats; the values seen show which they are.
-   backboardd normally hands apps the turned size already; this covers one that starts with the old size. */
-static bool g_landscapeActive = false;
-static float g_landscapeRadians = 0.0f;
-static void (*orig_GSSetMainScreenInfo)(uint32_t, uint32_t, uint32_t, uint32_t) = NULL;
+/* The orientation iOS is told it is held in, or 0 while the screen is not turned */
+static int g_landscapeOrientation = 0;
 
 static uint32_t float_bits(float f) {
     uint32_t u;
@@ -475,23 +464,6 @@ static float dimension_value(uint32_t raw) {
 
 static uint32_t dimension_like(uint32_t sample, float value) {
     return is_int_dimension(sample) ? (uint32_t)value : float_bits(value);
-}
-
-static void hook_GSSetMainScreenInfo(uint32_t w, uint32_t h, uint32_t scale, uint32_t radians) {
-    if (g_landscapeActive && dimension_value(w) > dimension_value(h)) {
-        uint32_t t = w; w = h; h = t;
-        radians = float_bits(g_landscapeRadians);
-    }
-    orig_GSSetMainScreenInfo(w, h, scale, radians);
-}
-
-static void hook_screen_info(void) {
-    void *sym = dlsym((void *)(intptr_t)(-2), "GSSetMainScreenInfo");
-    if (sym) {
-        MSHookFunction(sym, (void *)hook_GSSetMainScreenInfo, (void **)&orig_GSSetMainScreenInfo);
-    } else {
-        ios4atv_log("Display: GSSetMainScreenInfo not found.");
-    }
 }
 
 static void write_turned_answer(const char *text) {
@@ -569,12 +541,11 @@ static bool set_backboardd_geometry(CGSize output, int degrees) {
 
 /* backboardd only */
 static void apply_display_rotation(void) {
-    static char neutral[24] = "";
-    char line[160];
-    DisplayRotation rot = read_display_rotation();
-    bool turn = rot.turn && access(DISPLAY_ACTIVE_PATH, F_OK) == 0;
+    static bool turned = false;
+    char line[128];
+    int degrees = access(DISPLAY_ACTIVE_PATH, F_OK) == 0 ? read_display_rotation().degrees : 0;
 
-    if (!turn && !g_landscapeActive) {
+    if (degrees == 0 && !turned) {
         write_turned_answer("no\n"); /* Never turned, so there is nothing to put back */
         return;
     }
@@ -586,26 +557,15 @@ static void apply_display_rotation(void) {
         return;
     }
     id display = ((id (*)(id, SEL, unsigned))objc_msgSend)(displays, sel_registerName("objectAtIndex:"), 0);
-    if (!neutral[0]) { /* What the screen used before we ever changed it */
-        id was = ((id (*)(id, SEL))objc_msgSend)(display, sel_registerName("orientation"));
-        if (!was || !CFStringGetCString((CFStringRef)was, neutral, sizeof(neutral), kCFStringEncodingUTF8)) {
-            snprintf(neutral, sizeof(neutral), "landscapeRight");
-        }
-    }
-    /* Geometry first: if backboardd is not the version we know, leave the picture alone too */
     CGRect b = ((CGRect (*)(id, SEL))objc_msgSend_stret)(display, sel_registerName("bounds"));
-    if (!set_backboardd_geometry(b.size, turn ? rot.angle : 0)) {
+    if (!set_backboardd_geometry(b.size, degrees)) {
         ios4atv_log("Display: backboardd's screen geometry is not where expected; not turning the screen.");
         return;
     }
-    const char *target = turn ? rot.orientation : neutral;
-    CFStringRef value = CFStringCreateWithCString(kCFAllocatorDefault, target, kCFStringEncodingUTF8);
-    ((void (*)(id, SEL, id))objc_msgSend)(display, sel_registerName("setOrientation:"), (id)value);
-    CFRelease(value);
-    g_landscapeActive = turn;
-    write_turned_answer(turn ? "yes\n" : "no\n");
-    snprintf(line, sizeof(line), "Display: output %dx%d, was %s, now %s, reported angle %d.",
-             (int)b.size.width, (int)b.size.height, neutral, target, turn ? rot.angle : 0);
+    turned = degrees != 0;
+    write_turned_answer(turned ? "yes\n" : "no\n");
+    snprintf(line, sizeof(line), "Display: output %dx%d, screen angle now %d.",
+             (int)b.size.width, (int)b.size.height, degrees);
     ios4atv_log(line);
 }
 
@@ -805,7 +765,9 @@ static CGRect hook_UIScreen_appFrame(id self, SEL _cmd) {
     CGRect r = hook_UIScreen_bounds(self, _cmd);
     if (orig_UIScreen_appFrame) {
         CGRect origApp = ((CGRect (*)(id, SEL))orig_UIScreen_appFrame)(self, _cmd);
-        if (!g_useFourThreeForCurrentProcess) {
+        CGRect real = ((CGRect (*)(id, SEL))orig_UIScreen_bounds)(self, sel_registerName("bounds"));
+        bool alreadyFits = real.size.width == r.size.width && real.size.height == r.size.height;
+        if (!g_useFourThreeForCurrentProcess || alreadyFits) {
             return origApp;
         }
         if (origApp.origin.y > 0.0f && r.size.height > origApp.origin.y) {
@@ -1011,9 +973,6 @@ static void log_display_modes(id display) {
     ios4atv_log(line);
 }
 
-/* Interface and device orientation share the value 4 here: landscape, as reported while the screen is turned */
-#define UI_ORIENTATION_LANDSCAPE 4
-
 /* Ask backboardd to match DISPLAY_ACTIVE_PATH, and wait up to 3 seconds for its answer.
    Returns whether the screen is turned now. */
 static bool request_display_rotation(void) {
@@ -1070,9 +1029,8 @@ static void apply_display_request(void) {
                 g_hdmi1024Active = true;
                 bool turned = request_display_rotation();
                 if (turned && write_active_marker("1024x768 landscape\n")) {
-                    g_landscapeActive = true;
-                    g_landscapeRadians = (float)rot.angle * 3.14159265f / 180.0f;
-                } else if (rot.turn) {
+                    g_landscapeOrientation = rot.orientation;
+                } else if (rot.degrees != 0) {
                     ios4atv_log("Display: the screen did not turn; staying in the upright layout.");
                 }
                 return;
@@ -1088,25 +1046,40 @@ static void apply_display_request(void) {
     }
 }
 
+/* UIKit treats the TV as an external display, like one plugged into an iPad: it then ignores the screen angle, and
+   apps lay out as if there were no status bar, which hides their title bars behind it. The TV is the main screen. */
+static IMP orig_UIScreen_isExternal = NULL;
+static char hook_UIScreen_isExternal(id self, SEL _cmd) {
+    if (((char (*)(id, SEL))objc_msgSend)(self, sel_registerName("_isMainScreen"))) return 0;
+    return ((char (*)(id, SEL))orig_UIScreen_isExternal)(self, _cmd);
+}
+
+static void init_main_screen_hook(void) {
+    Class cls = objc_getClass("UIScreen");
+    if (cls && class_getInstanceMethod(cls, sel_registerName("_isExternal")) &&
+        class_getInstanceMethod(cls, sel_registerName("_isMainScreen"))) {
+        MSHookMessageEx(cls, sel_registerName("_isExternal"), (IMP)hook_UIScreen_isExternal, &orig_UIScreen_isExternal);
+    }
+}
+
 /* There is no accelerometer, so iOS never learns that the screen is sideways. Tell it, wherever it asks. */
 static int (*orig_BKHIDServicesGetNonFlatDeviceOrientation)(void) = NULL;
 static int hook_BKHIDServicesGetNonFlatDeviceOrientation(void) {
-    return UI_ORIENTATION_LANDSCAPE;
+    return g_landscapeOrientation;
 }
 
 static IMP orig_SB_interfaceOrientation = NULL;
 static int hook_SB_interfaceOrientation(id self, SEL _cmd) {
-    return UI_ORIENTATION_LANDSCAPE;
+    return g_landscapeOrientation;
 }
 
 /* SpringBoard forces upright for its first launch screen; force landscape instead */
 static IMP orig_SBLock_override = NULL;
 static void hook_SBLock_override(id self, SEL _cmd, id reason, int orientation) {
-    ((void (*)(id, SEL, id, int))orig_SBLock_override)(self, _cmd, reason, UI_ORIENTATION_LANDSCAPE);
+    ((void (*)(id, SEL, id, int))orig_SBLock_override)(self, _cmd, reason, g_landscapeOrientation);
 }
 
 static void init_landscape_hooks(bool isSpringBoard) {
-    hook_screen_info();
     void *nonFlat = dlsym((void *)(intptr_t)(-2), "BKHIDServicesGetNonFlatDeviceOrientation");
     if (nonFlat) {
         MSHookFunction(nonFlat, (void *)hook_BKHIDServicesGetNonFlatDeviceOrientation,
@@ -1205,10 +1178,14 @@ static void ios4atv_init(void) {
         objc_autoreleasePoolPop(pool);
     } else {
         g_hdmi1024Active = access(DISPLAY_ACTIVE_PATH, F_OK) == 0;
-        g_landscapeActive = active_marker_says_landscape();
-        g_landscapeRadians = (float)read_display_rotation().angle * 3.14159265f / 180.0f;
+        if (active_marker_says_landscape()) {
+            g_landscapeOrientation = read_display_rotation().orientation;
+        }
     }
-    if (g_landscapeActive) {
+    if (g_hdmi1024Active) {
+        init_main_screen_hook();
+    }
+    if (g_landscapeOrientation) {
         init_landscape_hooks(strcmp(prog, "SpringBoard") == 0);
     }
 
