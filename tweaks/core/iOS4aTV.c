@@ -51,6 +51,13 @@ extern CFMessagePortRef CFMessagePortCreateLocal(CFAllocatorRef allocator, CFStr
 extern CFRunLoopSourceRef CFMessagePortCreateRunLoopSource(CFAllocatorRef allocator, CFMessagePortRef local, CFIndex order);
 extern CFRunLoopRef CFRunLoopGetMain(void);
 extern void CFRunLoopAddSource(CFRunLoopRef rl, CFRunLoopSourceRef source, CFStringRef mode);
+typedef struct __CFRunLoopTimer *CFRunLoopTimerRef;
+typedef void (*CFRunLoopTimerCallBack)(CFRunLoopTimerRef timer, void *info);
+extern CFRunLoopTimerRef CFRunLoopTimerCreate(CFAllocatorRef allocator, double fireDate, double interval, uint32_t flags,
+                                              CFIndex order, CFRunLoopTimerCallBack callout, void *context);
+extern void CFRunLoopAddTimer(CFRunLoopRef rl, CFRunLoopTimerRef timer, CFStringRef mode);
+extern void CFRunLoopTimerInvalidate(CFRunLoopTimerRef timer);
+extern double CFAbsoluteTimeGetCurrent(void);
 extern const uint8_t *CFDataGetBytePtr(CFDataRef data);
 extern CFIndex CFDataGetLength(CFDataRef data);
 extern CFTypeRef CFRetain(CFTypeRef cf);
@@ -1697,6 +1704,11 @@ static void init_landscape_hooks(bool isSpringBoard) {
 static void (*fn_hid_abs_move)(uint16_t button, float x, float y) = NULL;
 static bool g_scrolling = false;
 static CGPoint g_scrollPoint;
+#define SCROLL_LOST_AFTER 2.0 /* seconds without news from the mouse, in case the message that ends a scroll got lost */
+#define SIDE_SWIPE_GAIN 2.0f  /* a swipe across the narrow mouse has to be enough for a whole page */
+static CFRunLoopTimerRef g_scrollTimer = NULL;
+static double g_lastScrollTime = 0;
+static bool g_sideSwipe = false;
 
 static float clamp_to(float value, float size) {
     return value < 0.0f ? 0.0f : (value > size - 1.0f ? size - 1.0f : value);
@@ -1705,7 +1717,18 @@ static float clamp_to(float value, float size) {
 static void end_scroll(void) {
     if (!g_scrolling) return;
     g_scrolling = false;
+    if (g_scrollTimer) {
+        CFRunLoopTimerInvalidate(g_scrollTimer);
+        CFRelease(g_scrollTimer);
+        g_scrollTimer = NULL;
+    }
     fn_hid_abs_move(0, g_scrollPoint.x, g_scrollPoint.y);
+}
+
+static void scroll_timer(CFRunLoopTimerRef timer, void *info) {
+    (void)timer;
+    (void)info;
+    if (CFAbsoluteTimeGetCurrent() - g_lastScrollTime >= SCROLL_LOST_AFTER) end_scroll();
 }
 
 /* The pointer and injected touches use the upright 768x1024 screen, so turn TV directions the way the picture is turned */
@@ -1732,6 +1755,8 @@ static void begin_scroll(CGPoint from) {
     g_scrollPoint = from;
     fn_hid_abs_move(1, from.x, from.y);
     g_scrolling = true;
+    g_scrollTimer = CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + 0.5, 0.5, 0, 0, scroll_timer, NULL);
+    if (g_scrollTimer) CFRunLoopAddTimer(CFRunLoopGetMain(), g_scrollTimer, kCFRunLoopCommonModes);
 }
 
 static void move_scroll(CGPoint by) {
@@ -1743,13 +1768,34 @@ static void move_scroll(CGPoint by) {
 
 static void finger_scroll(const ScrollMessage *message) {
     CGPoint pointer;
+    float dx = message->dx, dy = message->dy;
     if (message->phase == SCROLL_BEGIN) {
         if (!pointer_location(&pointer)) return;
         begin_scroll(pointer);
+        g_sideSwipe = dx * dx > dy * dy;
     } else if (!g_scrolling) {
         return;
     }
-    move_scroll(tv_to_screen(message->dx, message->dy));
+    if (g_sideSwipe) {
+        dx *= SIDE_SWIPE_GAIN;
+        dy = 0.0f;
+    }
+    CGPoint by = tv_to_screen(dx, dy);
+    CGSize size = screen_size();
+    float x = g_scrollPoint.x + by.x, y = g_scrollPoint.y + by.y;
+    bool pastEdge = x < 0.0f || y < 0.0f || x > size.width - 1.0f || y > size.height - 1.0f;
+    move_scroll(by);
+    /* Holding the finger still at the edge would lose its speed, and a page would snap back. Let go while it moves. */
+    if (pastEdge) end_scroll();
+}
+
+/* A click while the scroll finger is still down would only move that finger, and end up where the scroll began. */
+static IMP orig_SB_handleMouse = NULL;
+static void hook_SB_handleMouse(id self, SEL _cmd, CGPoint point, int buttons) {
+    static int before = 0;
+    if (buttons && !before) end_scroll();
+    before = buttons;
+    ((void (*)(id, SEL, CGPoint, int))orig_SB_handleMouse)(self, _cmd, point, buttons);
 }
 
 /* How far along one axis a drag should go when the pointer is pushed by d at position p: only at that edge, and the
@@ -1799,6 +1845,7 @@ static CFDataRef scroll_message(CFMessagePortRef port, int32_t msgid, CFDataRef 
     if (!data || CFDataGetLength(data) != (CFIndex)sizeof(ScrollMessage)) return NULL;
     ScrollMessage message;
     memcpy(&message, CFDataGetBytePtr(data), sizeof(message));
+    g_lastScrollTime = CFAbsoluteTimeGetCurrent();
     if (msgid == MESSAGE_REMOTE_SELECT) {
         remote_unlock();
     } else if (message.phase == SCROLL_END) {
@@ -1816,6 +1863,12 @@ static void init_scrolling(void) {
     if (!lib) return;
     fn_hid_abs_move = (void (*)(uint16_t, float, float))dlsym(lib, "hid_inject_mouse_abs_move");
     if (!fn_hid_abs_move) return;
+    /* MouseSupport adds this method when it loads */
+    Class clsSB = objc_getClass("SpringBoard");
+    SEL handleMouse = sel_registerName("handleMouseEventAtPoint:buttons:");
+    if (clsSB && class_getInstanceMethod(clsSB, handleMouse)) {
+        MSHookMessageEx(clsSB, handleMouse, (IMP)hook_SB_handleMouse, &orig_SB_handleMouse);
+    }
     CFStringRef name = make_cfstr(SCROLL_PORT_NAME);
     CFMessagePortRef port = CFMessagePortCreateLocal(kCFAllocatorDefault, name, scroll_message, NULL, NULL);
     CFRelease(name);
@@ -1859,13 +1912,6 @@ static void hook_SB_didFinishLaunching(id self, SEL _cmd, id app) {
 #define SWITCHING_SHOW_TICKS 200 /* 20 s, longer than a switch takes */
 #define SWITCHING_LEVEL -3000.0f /* the same as Apple's */
 
-typedef struct __CFRunLoopTimer *CFRunLoopTimerRef;
-typedef void (*CFRunLoopTimerCallBack)(CFRunLoopTimerRef timer, void *info);
-extern CFRunLoopTimerRef CFRunLoopTimerCreate(CFAllocatorRef allocator, double fireDate, double interval, uint32_t flags,
-                                              CFIndex order, CFRunLoopTimerCallBack callout, void *context);
-extern void CFRunLoopAddTimer(CFRunLoopRef rl, CFRunLoopTimerRef timer, CFStringRef mode);
-extern void CFRunLoopTimerInvalidate(CFRunLoopTimerRef timer);
-extern double CFAbsoluteTimeGetCurrent(void);
 extern void *CGDataProviderCreateWithCFData(CFDataRef data);
 extern void *CGImageCreateWithPNGDataProvider(void *provider, const float *decode, bool interpolate, int intent);
 extern size_t CGImageGetWidth(void *image);
