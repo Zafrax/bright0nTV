@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The iOS4aTV page in Settings, shown by PreferenceLoader. iOS4aTV.dylib reads the values. -->
+<plist version="1.0">
+<dict>
+	<key>entry</key>
+	<dict>
+		<key>cell</key>
+		<string>PSLinkCell</string>
+		<key>label</key>
+		<string>iOS4aTV</string>
+	</dict>
+	<key>title</key>
+	<string>iOS4aTV</string>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Lock Screen</string>
+			<key>footerText</key>
+			<string>Swipe: drag the slider with the mouse. Tap: click anywhere on the Lock Screen.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>defaults</key>
+			<string>com.ios4atv.settings</string>
+			<key>key</key>
+			<string>UnlockWith</string>
+			<key>default</key>
+			<string>swipe</string>
+			<key>label</key>
+			<string>Unlock with</string>
+			<key>validTitles</key>
+			<array>
+				<string>Swipe</string>
+				<string>Tap</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<string>swipe</string>
+				<string>tap</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

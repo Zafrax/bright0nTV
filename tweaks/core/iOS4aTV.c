@@ -29,6 +29,9 @@ extern CFArrayRef CFArrayCreate(CFAllocatorRef allocator, const void **values, C
 extern const void *CFDictionaryGetValue(CFDictionaryRef theDict, const void *key);
 extern unsigned long CFGetTypeID(CFTypeRef cf);
 extern unsigned long CFBooleanGetTypeID(void);
+extern unsigned long CFStringGetTypeID(void);
+extern CFTypeRef CFPreferencesCopyAppValue(CFStringRef key, CFStringRef applicationID);
+extern bool CFPreferencesAppSynchronize(CFStringRef applicationID);
 extern unsigned long CFNumberGetTypeID(void);
 extern bool CFNumberGetValue(CFNumberRef number, CFIndex theType, void *valuePtr);
 extern bool CFBooleanGetValue(CFBooleanRef boolean);
@@ -39,6 +42,17 @@ extern CFMessagePortRef CFMessagePortCreateRemote(CFAllocatorRef allocator, CFSt
 extern int32_t CFMessagePortSendRequest(CFMessagePortRef remote, int32_t msgid, CFDataRef data, double sendTimeout,
                                         double rcvTimeout, CFStringRef replyMode, CFDataRef *returnData);
 extern void CFMessagePortInvalidate(CFMessagePortRef port);
+typedef CFDataRef (*CFMessagePortCallBack)(CFMessagePortRef local, int32_t msgid, CFDataRef data, void *info);
+typedef struct __CFRunLoop *CFRunLoopRef;
+typedef struct __CFRunLoopSource *CFRunLoopSourceRef;
+extern const CFStringRef kCFRunLoopCommonModes;
+extern CFMessagePortRef CFMessagePortCreateLocal(CFAllocatorRef allocator, CFStringRef name, CFMessagePortCallBack callout,
+                                                 void *context, uint8_t *shouldFreeInfo);
+extern CFRunLoopSourceRef CFMessagePortCreateRunLoopSource(CFAllocatorRef allocator, CFMessagePortRef local, CFIndex order);
+extern CFRunLoopRef CFRunLoopGetMain(void);
+extern void CFRunLoopAddSource(CFRunLoopRef rl, CFRunLoopSourceRef source, CFStringRef mode);
+extern const uint8_t *CFDataGetBytePtr(CFDataRef data);
+extern CFIndex CFDataGetLength(CFDataRef data);
 extern CFTypeRef CFRetain(CFTypeRef cf);
 extern void CFRelease(CFTypeRef cf);
 
@@ -827,8 +841,24 @@ static void hook_SBAway_dimScreen(id self, SEL _cmd, char animated) {
     }
 }
 
-/* MouseSupport unlocks the Lock Screen on any mouse click, with the sound off. Ignore those two calls, so the click
-   reaches the slider like a finger would. Everything else that unlocks (Home button, SpringBoard itself) still works. */
+/* MouseSupport unlocks the Lock Screen on any mouse click, with the sound off, by calling attemptUnlock and then
+   unlockWithSound:. Unless Settings > iOS4aTV says a tap should unlock, ignore both, so the click reaches the slider
+   like a finger would. Everything else that unlocks (Home button, SpringBoard itself) still works. */
+static bool tap_unlocks(void) {
+    CFStringRef domain = make_cfstr("com.ios4atv.settings");
+    CFStringRef key = make_cfstr("UnlockWith");
+    CFPreferencesAppSynchronize(domain); /* Settings may have changed it since the last click */
+    CFTypeRef value = CFPreferencesCopyAppValue(key, domain);
+    char choice[16] = {0};
+    bool tap = value && CFGetTypeID(value) == CFStringGetTypeID() &&
+               CFStringGetCString((CFStringRef)value, choice, sizeof(choice), kCFStringEncodingUTF8) &&
+               strcmp(choice, "tap") == 0;
+    if (value) CFRelease(value);
+    CFRelease(key);
+    CFRelease(domain);
+    return tap;
+}
+
 static bool is_mousesupport_address(const void *address) {
     Dl_info info;
     return dladdr(address, &info) && info.dli_fname && strstr(info.dli_fname, "/MouseSupport.dylib");
@@ -836,13 +866,17 @@ static bool is_mousesupport_address(const void *address) {
 
 static IMP orig_SBAway_attemptUnlock = NULL;
 static int hook_SBAway_attemptUnlock(id self, SEL _cmd) {
+    /* Always silent, so a tap leaves the unlocking to the unlockWithSound: that follows */
     if (is_mousesupport_address(__builtin_return_address(0))) return 0;
     return ((int (*)(id, SEL))orig_SBAway_attemptUnlock)(self, _cmd);
 }
 
 static IMP orig_SBAway_unlockWithSound = NULL;
 static int hook_SBAway_unlockWithSound(id self, SEL _cmd, char sound) {
-    if (is_mousesupport_address(__builtin_return_address(0))) return 0;
+    if (is_mousesupport_address(__builtin_return_address(0))) {
+        if (!tap_unlocks()) return 0;
+        sound = ((char (*)(id, SEL))objc_msgSend)((id)objc_getClass("SBSoundPreferences"), sel_registerName("playLockSound"));
+    }
     return ((int (*)(id, SEL, char))orig_SBAway_unlockWithSound)(self, _cmd, sound);
 }
 
@@ -1315,9 +1349,95 @@ static void init_landscape_hooks(bool isSpringBoard) {
 }
 
 /* What UIKit ended up with, which is what decides whether the mode alone is enough */
+/* Scrolling with a Magic Mouse: BTMouseEnabler sends how far the finger slid, and this drags a finger on the screen from
+   the MouseSupport pointer, through the same libhidsupport calls MouseSupport clicks with. The pointer stays put. */
+#define SCROLL_PORT_NAME "com.ios4atv.scroll"
+enum { SCROLL_BEGIN = 0, SCROLL_MOVE = 1, SCROLL_END = 2 };
+typedef struct {
+    int32_t phase;
+    float dx; /* right and down are positive, as seen on the TV */
+    float dy;
+} ScrollMessage;
+
+static void (*fn_hid_button_down)(uint16_t button) = NULL;
+static void (*fn_hid_button_up)(uint16_t button) = NULL;
+static void (*fn_hid_abs_move)(uint16_t button, float x, float y) = NULL;
+static bool g_scrolling = false;
+static CGPoint g_scrollPoint;
+
+static float clamp_to(float value, float size) {
+    return value < 0.0f ? 0.0f : (value > size - 1.0f ? size - 1.0f : value);
+}
+
+static void end_scroll(void) {
+    if (!g_scrolling) return;
+    g_scrolling = false;
+    fn_hid_button_up(0);
+    fn_hid_abs_move(0, g_scrollPoint.x, g_scrollPoint.y);
+}
+
+/* The pointer and injected touches use the upright 768x1024 screen, so turn TV directions the way the picture is turned */
+static CGPoint tv_to_screen(float dx, float dy) {
+    if (g_landscapeOrientation == 4) return (CGPoint){ dy, -dx };
+    if (g_landscapeOrientation == 3) return (CGPoint){ -dy, dx };
+    return (CGPoint){ dx, dy };
+}
+
+static CFDataRef scroll_message(CFMessagePortRef port, int32_t msgid, CFDataRef data, void *info) {
+    (void)port;
+    (void)msgid;
+    (void)info;
+    if (!data || CFDataGetLength(data) != (CFIndex)sizeof(ScrollMessage)) return NULL;
+    ScrollMessage message;
+    memcpy(&message, CFDataGetBytePtr(data), sizeof(message));
+    if (message.phase == SCROLL_END) {
+        end_scroll();
+        return NULL;
+    }
+    if (message.phase == SCROLL_BEGIN) {
+        end_scroll();
+        id app = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIApplication"), sel_registerName("sharedApplication"));
+        if (!object_responds(app, "mouseLocation")) return NULL;
+        g_scrollPoint = ((CGPoint (*)(id, SEL))objc_msgSend_stret)(app, sel_registerName("mouseLocation"));
+        fn_hid_abs_move(0, g_scrollPoint.x, g_scrollPoint.y);
+        fn_hid_button_down(0);
+        fn_hid_abs_move(1, g_scrollPoint.x, g_scrollPoint.y);
+        g_scrolling = true;
+    } else if (!g_scrolling) {
+        return NULL;
+    }
+    id screen = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIScreen"), sel_registerName("mainScreen"));
+    CGRect b = ((CGRect (*)(id, SEL))objc_msgSend_stret)(screen, sel_registerName("bounds"));
+    CGPoint d = tv_to_screen(message.dx, message.dy);
+    g_scrollPoint.x = clamp_to(g_scrollPoint.x + d.x, b.size.width);
+    g_scrollPoint.y = clamp_to(g_scrollPoint.y + d.y, b.size.height);
+    fn_hid_abs_move(1, g_scrollPoint.x, g_scrollPoint.y);
+    return NULL;
+}
+
+static void init_scrolling(void) {
+    void *lib = dlopen("/usr/local/lib/libhidsupport.dylib", 1);
+    if (!lib) return;
+    fn_hid_button_down = (void (*)(uint16_t))dlsym(lib, "hid_inject_button_down");
+    fn_hid_button_up = (void (*)(uint16_t))dlsym(lib, "hid_inject_button_up");
+    fn_hid_abs_move = (void (*)(uint16_t, float, float))dlsym(lib, "hid_inject_mouse_abs_move");
+    if (!fn_hid_button_down || !fn_hid_button_up || !fn_hid_abs_move) return;
+    CFStringRef name = make_cfstr(SCROLL_PORT_NAME);
+    CFMessagePortRef port = CFMessagePortCreateLocal(kCFAllocatorDefault, name, scroll_message, NULL, NULL);
+    CFRelease(name);
+    CFRunLoopSourceRef source = port ? CFMessagePortCreateRunLoopSource(kCFAllocatorDefault, port, 0) : NULL;
+    if (!source) {
+        ios4atv_log("Scrolling: could not open its message port.");
+        return;
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+    CFRelease(source);
+}
+
 static IMP orig_SB_didFinishLaunching = NULL;
 static void hook_SB_didFinishLaunching(id self, SEL _cmd, id app) {
     use_ipad_artwork();
+    init_scrolling();
     ((void (*)(id, SEL, id))orig_SB_didFinishLaunching)(self, _cmd, app);
     id scr = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIScreen"), sel_registerName("mainScreen"));
     if (!scr) return;
